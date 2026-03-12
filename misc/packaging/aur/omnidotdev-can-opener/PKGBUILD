@@ -1,0 +1,23 @@
+# Maintainer: Omni <team@omni.dev>
+pkgname=omnidotdev-can-opener
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Pop the lid on closed source"
+arch=('x86_64')
+url="https://can-opener.omni.dev"
+license=('MIT')
+depends=()
+makedepends=('cargo')
+source=("https://github.com/omnidotdev/can-opener/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "can-opener-$pkgver"
+  cargo build --release
+}
+
+package() {
+  cd "can-opener-$pkgver"
+  install -Dm755 "target/release/can-opener" "$pkgdir/usr/bin/can-opener"
+  install -Dm644 "LICENSE.md" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
