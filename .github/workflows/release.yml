@@ -1,4 +1,4 @@
-name: Release
+name: Release 🏗️
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   release:
-    name: Handle release
+    name: Handle release 🦋
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -51,7 +51,7 @@ jobs:
           fi
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.target }} 🔨
     needs: release
     if: needs.release.outputs.published == 'true' || needs.release.outputs.version_commit == 'true' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 30
