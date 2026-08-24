@@ -3,7 +3,7 @@
 
   <h1 align="center">can-opener</h1>
 
-[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/armory/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev)
+[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/armory/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
 
 </div>
 
