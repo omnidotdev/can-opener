@@ -10,7 +10,7 @@ jobs:
   test:
     name: Run tests 🦀
     timeout-minutes: 10
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
