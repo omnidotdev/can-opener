@@ -84,45 +84,17 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init => {
-            println!("TODO: interactive config generation");
-            ExitCode::SUCCESS
-        }
-        Commands::Check { .. } => {
-            println!("TODO: readiness scan");
-            ExitCode::SUCCESS
-        }
-        Commands::Open { .. } => {
-            println!("TODO: full pipeline");
-            ExitCode::SUCCESS
-        }
-        Commands::License { .. } => {
-            println!("TODO: license injection");
-            ExitCode::SUCCESS
-        }
-        Commands::Sanitize { .. } => {
-            println!("TODO: secret sanitization");
-            ExitCode::SUCCESS
-        }
-        Commands::Community { .. } => {
-            println!("TODO: community file generation");
-            ExitCode::SUCCESS
-        }
-        Commands::History { .. } => {
-            println!("TODO: history rewriting");
-            ExitCode::SUCCESS
-        }
-        Commands::Readme { .. } => {
-            println!("TODO: README scaffolding");
-            ExitCode::SUCCESS
-        }
-        Commands::Ci { .. } => {
-            println!("TODO: CI/CD scaffolding");
-            ExitCode::SUCCESS
-        }
-        Commands::Redact { .. } => {
-            println!("TODO: code redaction");
-            ExitCode::SUCCESS
-        }
+        Commands::Init => println!("TODO: interactive config generation"),
+        Commands::Check { .. } => println!("TODO: readiness scan"),
+        Commands::Open { .. } => println!("TODO: full pipeline"),
+        Commands::License { .. } => println!("TODO: license injection"),
+        Commands::Sanitize { .. } => println!("TODO: secret sanitization"),
+        Commands::Community { .. } => println!("TODO: community file generation"),
+        Commands::History { .. } => println!("TODO: history rewriting"),
+        Commands::Readme { .. } => println!("TODO: README scaffolding"),
+        Commands::Ci { .. } => println!("TODO: CI/CD scaffolding"),
+        Commands::Redact { .. } => println!("TODO: code redaction"),
     }
+
+    ExitCode::SUCCESS
 }
