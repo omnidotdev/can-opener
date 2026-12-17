@@ -26,6 +26,8 @@ fn make_run(root: &Path, target: Target) -> Run {
                 toggles: Vec::new(),
                 sample_export: None,
                 model: ModelConfig::default(),
+                extra_forbidden_names: Vec::new(),
+                canaries: Vec::new(),
             },
             completed: Vec::new(),
             terms_version: TERMS_VERSION.to_owned(),

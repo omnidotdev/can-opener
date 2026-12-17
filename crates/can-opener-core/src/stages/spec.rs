@@ -56,13 +56,13 @@ pub struct Feature {
 
 /// An open code fence: its character and the length of its opening run
 #[derive(Clone, Copy)]
-struct Fence {
-    marker: char,
-    length: usize,
+pub(crate) struct Fence {
+    pub(crate) marker: char,
+    pub(crate) length: usize,
 }
 
 /// The fence a line opens or closes, with whether the rest of the line is blank
-fn fence_of(line: &str) -> Option<(Fence, bool)> {
+pub(crate) fn fence_of(line: &str) -> Option<(Fence, bool)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
 
     if indent > 3 {

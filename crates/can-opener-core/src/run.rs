@@ -119,6 +119,12 @@ pub struct RunOptions {
     pub sample_export: Option<PathBuf>,
     /// Model settings
     pub model: crate::model::ModelConfig,
+    /// Extra names the clean spec must never contain, on top of the ones derived from the target
+    #[serde(default)]
+    pub extra_forbidden_names: Vec<String>,
+    /// Marker strings planted in the study material; finding one in the clean spec fails Filter
+    #[serde(default)]
+    pub canaries: Vec<String>,
 }
 
 /// Optional behavior changes applied to the rebuild
@@ -355,6 +361,8 @@ mod tests {
             toggles: vec![Toggle::NoTelemetry, Toggle::SelfHost],
             sample_export: Some("export.json".into()),
             model: ModelConfig::default(),
+            extra_forbidden_names: Vec::new(),
+            canaries: Vec::new(),
         }
     }
 

@@ -5,6 +5,7 @@
 //! builder only ever sees the filtered spec
 
 pub mod browser;
+pub mod page_log;
 pub mod repo_tools;
 pub mod stack_detect;
 pub mod web_fingerprint;
@@ -37,6 +38,9 @@ const WEB_SYSTEM_PROMPT: &str = include_str!("prompts/study_web.md");
 
 /// Where saved images go, relative to the study folder
 const ASSETS_DIR: &str = "assets";
+
+/// Where the text of visited pages goes, relative to the study folder
+const PAGES_DIR: &str = "pages";
 
 const TASK: &str = "Study the original in the source directory and write every spec section.";
 
@@ -267,13 +271,12 @@ async fn study_web(
     let facts = web_fingerprint::fingerprint(&client, &robots, start).await?;
     let table = web_fingerprint::render_markdown(&facts);
     let raw_spec = seed_raw_spec(&study, &facts, &table)?;
-    let tools = web_tools::web_tools(
-        std::sync::Arc::clone(session),
-        start,
-        robots,
-        raw_spec.clone(),
-    )
-    .ok_or_else(|| stage_error("the web target URL has no host"))?;
+    // Filter's leak checks need the page text the agent saw
+    let session: std::sync::Arc<dyn browser::BrowserSession> = std::sync::Arc::new(
+        page_log::PageLog::new(std::sync::Arc::clone(session), study.join(PAGES_DIR))?,
+    );
+    let tools = web_tools::web_tools(session, start, robots, raw_spec.clone())
+        .ok_or_else(|| stage_error("the web target URL has no host"))?;
     let agent = crate::agent::Agent::new(
         Stage::Study,
         provider,
@@ -355,6 +358,8 @@ mod tests {
                     toggles: Vec::new(),
                     sample_export: None,
                     model: ModelConfig::default(),
+                    extra_forbidden_names: Vec::new(),
+                    canaries: Vec::new(),
                 },
                 completed: Vec::new(),
                 terms_version: TERMS_VERSION.to_owned(),
@@ -628,6 +633,11 @@ mod tests {
         assert!(run.state.completed.contains(&Stage::Study));
         assert_eq!(session.closed(), 1);
         assert_eq!(session.loads(), [format!("{base}/")]);
+
+        let page = std::fs::read_to_string(dir.path().join("study/pages/1.txt")).unwrap();
+
+        assert!(page.contains("A tool for notes"));
+        assert!(page.contains("Pricing"));
 
         let facts: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("study/stack.json")).unwrap())
