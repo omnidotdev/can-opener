@@ -49,6 +49,9 @@ pub enum Error {
         /// Failure reason
         reason: String,
     },
+    /// The clean spec still leaks material from the original after every fix round
+    #[error("the clean spec still leaks material from the original:\n{}", crate::audit::leak::summarize(.0))]
+    Leak(Vec<crate::audit::leak::LeakFinding>),
     /// Filesystem or process I/O failed
     #[error(transparent)]
     Io(#[from] std::io::Error),

@@ -477,6 +477,25 @@ pub fn check_spec(
     findings
 }
 
+/// One line per finding: `file (kind): excerpt`
+#[must_use]
+pub fn summarize(findings: &[LeakFinding]) -> String {
+    findings
+        .iter()
+        .map(|finding| {
+            let kind = match finding.kind {
+                LeakKind::CodeLike => "code block",
+                LeakKind::SharedText => "text shared with the original",
+                LeakKind::Name => "forbidden name",
+                LeakKind::Canary => "planted marker",
+            };
+
+            format!("{} ({kind}): {}", finding.file, finding.excerpt)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Whether a name is worth forbidding: long enough and not a generic word
 fn usable(name: &str, min: usize) -> bool {
     name.chars().count() >= min && !GENERIC.contains(&name.to_ascii_lowercase().as_str())

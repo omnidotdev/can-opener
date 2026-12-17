@@ -58,6 +58,15 @@ pub struct Outcome {
     pub turns: usize,
 }
 
+/// The growing message history of one agent conversation
+#[derive(Debug)]
+pub struct Conversation {
+    run_id: String,
+    turn: Turn,
+    recorded: usize,
+    sent: usize,
+}
+
 /// One stage's agent: a system prompt, a tool set, and a provider
 pub struct Agent<'a> {
     /// Stage the agent runs for
@@ -131,37 +140,72 @@ impl<'a> Agent<'a> {
     /// Returns [`Error::Refusal`] when the model refuses, [`Error::Stage`] on an unexpected stop
     /// reason or when `max_turns` requests were sent, and any provider or I/O error
     pub async fn run(&self, task: &str) -> Result<Outcome> {
+        let mut conversation = self.conversation();
+
+        self.continue_with(&mut conversation, task).await
+    }
+
+    /// Start an empty conversation, to be driven with [`Agent::continue_with`]
+    #[must_use]
+    pub fn conversation(&self) -> Conversation {
+        Conversation {
+            run_id: format!(
+                "{}-{}",
+                now_rfc3339(),
+                RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ),
+            turn: Turn {
+                system: self.system.clone(),
+                tools: self.specs.clone(),
+                messages: Vec::new(),
+                effort: self.effort,
+            },
+            recorded: 0,
+            sent: 0,
+        }
+    }
+
+    /// Add `task` as a new user message to `conversation` and run until the model ends its turn
+    ///
+    /// The history is append-only, so a follow-up task sees everything the agent already did.
+    /// `max_turns` applies per call; the returned [`Outcome`] counts only this call's requests
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Agent::run`]
+    pub async fn continue_with(
+        &self,
+        conversation: &mut Conversation,
+        task: &str,
+    ) -> Result<Outcome> {
         std::fs::create_dir_all(&self.transcript_dir)?;
 
-        let run_id = format!(
-            "{}-{}",
-            now_rfc3339(),
-            RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        // The one conversation, extended in place so no turn copies the history
-        let mut turn = Turn {
-            system: self.system.clone(),
-            tools: self.specs.clone(),
-            messages: vec![json!({
-                "role": "user",
-                "content": [{ "type": "text", "text": task }],
-            })],
-            effort: self.effort,
-        };
+        let Conversation {
+            run_id,
+            turn,
+            recorded,
+            sent,
+        } = conversation;
+
+        turn.messages.push(json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": task }],
+        }));
+
         let mut usage = Usage::default();
         let mut turns = 0;
-        let mut recorded = 0;
 
         loop {
             if turns >= self.max_turns {
                 return Err(self.stage_error("turn limit reached"));
             }
 
-            let reply = self.provider.send(&turn).await?;
+            let reply = self.provider.send(turn).await?;
 
             turns += 1;
-            self.record(&run_id, turns, recorded, &turn, &reply)?;
-            recorded = turn.messages.len();
+            *sent += 1;
+            self.record(run_id, *sent, *recorded, turn, &reply)?;
+            *recorded = turn.messages.len();
             add_usage(&mut usage, &reply.usage);
 
             let Reply {

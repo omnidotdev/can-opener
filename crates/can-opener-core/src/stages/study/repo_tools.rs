@@ -69,7 +69,7 @@ pub fn repo_tools(source: PathBuf, raw_spec: PathBuf) -> Vec<Box<dyn Tool>> {
 
 /// The tool that writes raw spec sections into `raw_spec`
 #[must_use]
-pub(super) fn spec_writer(raw_spec: PathBuf) -> Box<dyn Tool> {
+pub(crate) fn spec_writer(raw_spec: PathBuf) -> Box<dyn Tool> {
     Box::new(WriteSpecSection::new(raw_spec))
 }
 
@@ -152,7 +152,7 @@ fn clip_bytes(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-pub(super) fn schema(properties: &Value, required: &[&str]) -> Value {
+pub(crate) fn schema(properties: &Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": properties,
