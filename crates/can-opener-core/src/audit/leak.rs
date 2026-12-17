@@ -1157,6 +1157,65 @@ pub fn check_spec(
     checks
 }
 
+/// Check arbitrary text files (a built app, for example) for forbidden names and canaries
+///
+/// `files` are `(path, text)` pairs. Only hard names and canaries are checked, since generic
+/// words are everywhere in code and the shared-text comparison belongs to the audit. One finding
+/// per file and name or canary, with names and canaries redacted from the excerpt
+#[must_use]
+pub fn check_texts(
+    files: &[(String, String)],
+    names: &ForbiddenNames,
+    canaries: &[String],
+) -> Vec<LeakFinding> {
+    let hard: Vec<String> = names
+        .hard
+        .iter()
+        .map(|name| name_tokens(name).concat())
+        .filter(|joined| !joined.is_empty())
+        .collect();
+    let canary_patterns: Vec<Regex> = canaries
+        .iter()
+        .filter_map(|canary| substring_pattern(canary))
+        .collect();
+    let mut checks = SpecChecks::default();
+
+    for (file, content) in files {
+        let doc = Doc::new(content);
+        let lower: Vec<String> = (0..doc.tokens.len())
+            .map(|at| doc.word(at).to_lowercase())
+            .collect();
+        let squashed = Squashed::new(content);
+
+        for joined in &hard {
+            if let Some((start, end)) = name_ranges(content, &doc, &lower, &squashed, joined)
+                .into_iter()
+                .next()
+            {
+                checks.findings.push(LeakFinding {
+                    file: file.clone(),
+                    kind: LeakKind::Name,
+                    excerpt: context(content, start, end, Some("[name]")),
+                });
+            }
+        }
+
+        for pattern in &canary_patterns {
+            if let Some(found) = pattern.find(content) {
+                checks.findings.push(LeakFinding {
+                    file: file.clone(),
+                    kind: LeakKind::Canary,
+                    excerpt: context(content, found.start(), found.end(), Some("[marker]")),
+                });
+            }
+        }
+    }
+
+    finish_excerpts(&mut checks, &hard, &canary_patterns);
+
+    checks.findings
+}
+
 /// One line per finding: `file (kind): excerpt`
 #[must_use]
 pub fn summarize(findings: &[LeakFinding]) -> String {
@@ -1669,6 +1728,30 @@ mod tests {
         canaries: &[&str],
     ) -> Vec<super::LeakFinding> {
         check_full(text, sources, names, canaries).findings
+    }
+
+    #[test]
+    fn check_texts_finds_names_and_canaries_in_any_file() {
+        let names = ForbiddenNames {
+            hard: vec!["quillmark".to_owned()],
+            flag: Vec::new(),
+        };
+        let files = vec![
+            (
+                "src/a.ts".to_owned(),
+                "const x = 1; // like QuillMark".to_owned(),
+            ),
+            ("src/b.ts".to_owned(), "fine text ZXQ-9 here".to_owned()),
+            ("src/c.ts".to_owned(), "nothing to see".to_owned()),
+        ];
+        let findings = super::check_texts(&files, &names, &["ZXQ-9".to_owned()]);
+
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert_eq!(findings[0].file, "src/a.ts");
+        assert_eq!(findings[0].kind, super::LeakKind::Name);
+        assert!(!findings[0].excerpt.to_lowercase().contains("quillmark"));
+        assert_eq!(findings[1].kind, super::LeakKind::Canary);
+        assert!(!findings[1].excerpt.contains("ZXQ-9"));
     }
 
     #[test]
