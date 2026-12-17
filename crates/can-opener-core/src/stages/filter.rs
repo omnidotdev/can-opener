@@ -120,7 +120,7 @@ async fn run_capped(
 
     if result.is_err() {
         // A failed run must not look finished, whatever an earlier run left in the state
-        let _ = run.unmark_done(Stage::Filter);
+        let _ = run.invalidate_from(Stage::Filter);
     }
 
     result
@@ -401,7 +401,7 @@ fn review_pending(work_dir: &Path) -> bool {
 
 /// Start from empty folders so nothing stale can pass the checks, and un-mark the stage
 fn reset(run: &mut Run, spec_dir: &Path, work_dir: &Path) -> Result<()> {
-    run.unmark_done(Stage::Filter)?;
+    run.invalidate_from(Stage::Filter)?;
 
     for dir in [spec_dir, work_dir] {
         for entry in std::fs::read_dir(dir)? {

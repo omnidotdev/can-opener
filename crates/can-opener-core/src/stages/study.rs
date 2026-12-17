@@ -69,6 +69,8 @@ pub struct StudyOutcome {
 /// Returns [`Error::Stage`] when there is no source folder, the raw spec has no features, or more
 /// than three sections are empty, and any provider or I/O error
 pub async fn run_repo(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutcome> {
+    run.invalidate_from(Stage::Study)?;
+
     let study = run.dir(Stage::Study)?;
     let source = study.join(SOURCE_DIR);
 
@@ -264,6 +266,8 @@ async fn study_web(
     start: &url::Url,
     robots: web_robots::RobotsCache,
 ) -> Result<StudyOutcome> {
+    run.invalidate_from(Stage::Study)?;
+
     let study = run.dir(Stage::Study)?;
     let guard = web_tools::NavGuard::new(start)
         .ok_or_else(|| stage_error("the web target URL has no host"))?;

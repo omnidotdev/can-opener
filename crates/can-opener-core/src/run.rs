@@ -305,6 +305,41 @@ impl Run {
         saved
     }
 
+    /// Record `stage` and every later stage as not finished and persist
+    ///
+    /// A rerun of an earlier stage makes the outputs of the later ones stale. Stages that are not
+    /// finished are left alone, so calling it again is a no-op
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be written
+    pub fn invalidate_from(&mut self, stage: Stage) -> crate::Result<()> {
+        if !self.state.completed.iter().any(|done| *done >= stage) {
+            return Ok(());
+        }
+
+        let before = self.state.completed.clone();
+
+        self.state.completed.retain(|done| *done < stage);
+
+        let saved = self.save();
+
+        if saved.is_err() {
+            self.state.completed = before;
+        }
+
+        saved
+    }
+
+    /// Folder for the resolved build stack (`resolved.json`), created on demand
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder cannot be created
+    pub fn stack_dir(&self) -> crate::Result<PathBuf> {
+        self.ensure_dir("stack")
+    }
+
     /// Folder for Filter's working files (leak check report, reviewer notes), created on demand
     ///
     /// Kept apart from the clean spec folder, which holds only the section files
@@ -709,5 +744,29 @@ mod tests {
         assert_eq!(scout, run.root.join("scout"));
         assert_eq!(transcripts, run.root.join("transcripts"));
         assert!(transcripts.is_dir());
+    }
+
+    #[test]
+    fn invalidate_from_unmarks_that_stage_and_later_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = sample_state("20260101-000000-abcd");
+        let mut run = Run::create(dir.path(), state).unwrap();
+
+        for stage in [Stage::Scout, Stage::Study, Stage::Filter, Stage::Build] {
+            run.mark_done(stage).unwrap();
+        }
+
+        run.invalidate_from(Stage::Filter).unwrap();
+
+        assert_eq!(run.state.completed, vec![Stage::Scout, Stage::Study]);
+
+        let reopened = Run::open(dir.path(), &run.state.id).unwrap();
+
+        assert_eq!(reopened.state.completed, vec![Stage::Scout, Stage::Study]);
+
+        run.invalidate_from(Stage::Filter).unwrap();
+        run.invalidate_from(Stage::Scout).unwrap();
+
+        assert_eq!(run.state.completed, Vec::<Stage>::new());
     }
 }
