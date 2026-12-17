@@ -8,6 +8,8 @@
 
 mod alternatives;
 
+pub(crate) use alternatives::robots_allows;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

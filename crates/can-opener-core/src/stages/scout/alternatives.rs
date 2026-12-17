@@ -405,7 +405,7 @@ fn rule_match_len(pattern: &str, path: &str) -> Option<usize> {
 /// Whether robots.txt content lets Can-Opener fetch `path` (with any query)
 ///
 /// The longest matching rule wins and `Allow` wins a tie; empty `Disallow` rules are ignored
-pub(super) fn robots_allows(robots: &str, path: &str) -> bool {
+pub fn robots_allows(robots: &str, path: &str) -> bool {
     let mut best: Option<(usize, bool)> = None;
     for rule in robots_rules(robots) {
         if rule.pattern.is_empty() {

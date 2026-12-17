@@ -278,6 +278,29 @@ fn web_name(raw: &str) -> String {
     }
 }
 
+/// The registrable domain of a host: `app.example.co.uk` gives `example.co.uk`
+///
+/// IP addresses, `localhost`, and other single-label hosts come back unchanged
+#[must_use]
+pub fn registrable_domain(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
+    let is_ip = host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[');
+
+    if is_ip || labels.len() <= 2 {
+        return host;
+    }
+
+    let suffix = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let keep = if TWO_PART_SUFFIXES.contains(&suffix.as_str()) {
+        3
+    } else {
+        2
+    };
+
+    labels[labels.len() - keep..].join(".")
+}
+
 /// The label just left of the public suffix: `app.example.co.uk` gives `example`
 fn registrable_label(domain: &str) -> String {
     let labels: Vec<&str> = domain
@@ -308,7 +331,7 @@ fn registrable_label(domain: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Target;
+    use super::{Target, registrable_domain};
     use crate::Error;
 
     fn repo(location: &str) -> Target {
@@ -595,5 +618,16 @@ mod tests {
 
         assert_eq!(json["kind"], "web");
         assert_eq!(json["url"], "https://app.example.com");
+    }
+
+    #[test]
+    fn registrable_domains() {
+        assert_eq!(registrable_domain("app.Example.com"), "example.com");
+        assert_eq!(registrable_domain("example.com."), "example.com");
+        assert_eq!(registrable_domain("a.b.example.co.uk"), "example.co.uk");
+        assert_eq!(registrable_domain("example.co.uk"), "example.co.uk");
+        assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
+        assert_eq!(registrable_domain("localhost"), "localhost");
+        assert_eq!(registrable_domain("[::1]"), "[::1]");
     }
 }

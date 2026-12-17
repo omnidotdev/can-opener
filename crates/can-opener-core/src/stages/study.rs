@@ -6,6 +6,8 @@
 
 pub mod repo_tools;
 pub mod stack_detect;
+pub mod web_fingerprint;
+pub mod web_robots;
 
 use crate::model::{Effort, Provider, Usage};
 use crate::run::{Run, Stage};
