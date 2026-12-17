@@ -45,6 +45,10 @@ pub struct ResolvedStack {
     pub test_cmd: String,
     /// Hosts the sandbox may reach: the union over the languages involved
     pub registries: Vec<String>,
+    /// Languages (or profile ids) behind the stack, primary first; empty in files saved before
+    /// the field existed, which are then checked against the image alone
+    #[serde(default)]
+    pub languages: Vec<String>,
     /// Guidance for the builder
     pub guidance: String,
     /// Notes for the report, for example a fallback
@@ -53,6 +57,9 @@ pub struct ResolvedStack {
 
 /// Longest `summary` a resolved stack carries, in bytes
 const SUMMARY_LIMIT: usize = 2048;
+/// Longest single note, in bytes, and most notes a resolved stack carries
+const NOTE_LIMIT: usize = 1024;
+const NOTES_MAX: usize = 32;
 const BUN_IMAGE: &str = "oven/bun:1";
 
 impl ResolvedStack {
@@ -63,8 +70,9 @@ impl ResolvedStack {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Config`] for an unknown image, an unknown registry host, or a summary
-    /// that is too long or holds control characters
+    /// Returns [`Error::Config`] for an unknown image, a registry host outside the languages the
+    /// stack implies (plus the OS mirrors), or a summary or note that is too long or holds
+    /// control characters
     pub fn validate(&self) -> Result<()> {
         if !known_images().contains(&self.image.as_str()) {
             return Err(Error::Config(format!(
@@ -73,9 +81,17 @@ impl ResolvedStack {
             )));
         }
 
+        let allowed = self.implied_registries()?;
+
         for host in &self.registries {
             if !known_registries().contains(&host.as_str()) {
                 return Err(Error::Config(format!("unknown stack registry {host:?}")));
+            }
+
+            if !allowed.contains(&host.as_str()) {
+                return Err(Error::Config(format!(
+                    "stack registry {host:?} does not belong to the stack's languages"
+                )));
             }
         }
 
@@ -85,7 +101,57 @@ impl ResolvedStack {
             ));
         }
 
+        if self.notes.len() > NOTES_MAX
+            || self
+                .notes
+                .iter()
+                .any(|note| note.len() > NOTE_LIMIT || note.chars().any(char::is_control))
+        {
+            return Err(Error::Config(
+                "the stack notes are too many, too long, or hold control characters".to_owned(),
+            ));
+        }
+
         Ok(())
+    }
+
+    /// Hosts the stack's languages (or, without any, its image) may use, plus the OS mirrors
+    fn implied_registries(&self) -> Result<Vec<&'static str>> {
+        let mut hosts: Vec<&'static str> = BASE.to_vec();
+
+        if self.languages.is_empty() {
+            for (_, registries) in implied_by_image(&self.image) {
+                hosts.extend(registries);
+            }
+
+            return Ok(hosts);
+        }
+
+        for (index, name) in self.languages.iter().enumerate() {
+            let matches = implied_by_name(name);
+
+            if matches.is_empty() {
+                return Err(Error::Config(format!("unknown stack language {name:?}")));
+            }
+
+            // The image runs the primary language; the others only widen the registries
+            if index == 0
+                && !matches
+                    .iter()
+                    .any(|(images, _)| images.contains(&self.image.as_str()))
+            {
+                return Err(Error::Config(format!(
+                    "stack image {:?} does not match the primary language {name:?}",
+                    self.image
+                )));
+            }
+
+            for (_, registries) in matches {
+                hosts.extend(registries);
+            }
+        }
+
+        Ok(hosts)
     }
 
     /// Read and validate a saved `resolved.json`
@@ -100,6 +166,48 @@ impl ResolvedStack {
 
         Ok(stack)
     }
+}
+
+type Implied = (Vec<&'static str>, &'static [&'static str]);
+
+/// Images and registries of the languages and profiles that `name` (a language name, alias, or
+/// profile id) stands for
+fn implied_by_name(name: &str) -> Vec<Implied> {
+    let mut out = Vec::new();
+
+    if let Some(language) = find_language(name) {
+        let mut images = vec![language.image];
+
+        if language.js_family {
+            images.push(BUN_IMAGE);
+        }
+
+        out.push((images, language.registries));
+    }
+
+    if let Some(profile) = PROFILES.iter().find(|profile| profile.id == name) {
+        out.push((vec![profile.image], profile.registries));
+    }
+
+    out
+}
+
+/// Registries of every language and profile that can run in `image`
+fn implied_by_image(image: &str) -> Vec<Implied> {
+    let mut out: Vec<Implied> = LANGUAGES
+        .iter()
+        .filter(|language| language.image == image || (image == BUN_IMAGE && language.js_family))
+        .map(|language| (vec![language.image], language.registries))
+        .collect();
+
+    out.extend(
+        PROFILES
+            .iter()
+            .filter(|profile| profile.image == image)
+            .map(|profile| (vec![profile.image], profile.registries)),
+    );
+
+    out
 }
 
 /// Every image a resolved stack may name
@@ -433,6 +541,7 @@ fn from_profile(profile: &StackProfile) -> ResolvedStack {
             .iter()
             .map(|host| (*host).to_owned())
             .collect(),
+        languages: vec![profile.id.to_owned()],
         guidance: profile.guidance.to_owned(),
         notes: Vec::new(),
     }
@@ -540,9 +649,14 @@ fn resolve_mirror(facts: &[StackFact]) -> ResolvedStack {
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.js_family.cmp(&b.0.js_family)));
 
     if !unsupported.is_empty() {
-        notes.push(format!(
-            "Unsupported languages in the original stack were ignored: {}",
-            unsupported.join(", ")
+        // The values come from model-read facts, so the note is cleaned and cut
+        notes.push(clean(
+            &format!(
+                "Unsupported languages in the original stack were ignored: {}",
+                unsupported.join(", ")
+            ),
+            NOTE_LIMIT,
+            false,
         ));
     }
 
@@ -616,6 +730,8 @@ fn build(
         push_unique(&mut names, language.name);
     }
 
+    let names_of_languages = names.clone();
+
     for tech in techs {
         push_unique(&mut names, &clean(tech, 200, false));
     }
@@ -632,6 +748,7 @@ fn build(
         image: image.to_owned(),
         test_cmd: test_cmd.to_owned(),
         registries,
+        languages: names_of_languages,
         notes,
     }
 }
@@ -1201,6 +1318,38 @@ mod tests {
 
             assert!(bad.validate().is_err(), "{host:?}");
         }
+
+        // A host that is known, but belongs to another language, is refused
+        let mut bad = good.clone();
+
+        bad.registries.push("pypi.org".to_owned());
+
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+
+        bad.notes = vec!["a\nb".to_owned()];
+
+        assert!(bad.validate().is_err());
+
+        bad.notes = vec!["a".repeat(2000)];
+
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+
+        bad.languages = vec!["Python".to_owned()];
+
+        assert!(bad.validate().is_err(), "image must match the primary");
+
+        // Files saved before `languages` existed are checked against the image
+        let mut legacy = good.clone();
+
+        legacy.languages.clear();
+        legacy.validate().unwrap();
+        legacy.registries.push("pypi.org".to_owned());
+
+        assert!(legacy.validate().is_err());
 
         let mut bad = good;
 

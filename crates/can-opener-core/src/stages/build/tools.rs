@@ -113,6 +113,25 @@ pub(super) fn confine(root: &Path, relative: &str, must_exist: bool) -> Result<P
     Ok(path)
 }
 
+/// Open a file for reading without following a symlink in the last path component
+///
+/// [`confine`] already refuses symlinks, but a check and an open are two steps; this closes the
+/// gap for the file itself (the builder is also paused while host tools run)
+pub(super) fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+
+    options.read(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    options.open(path)
+}
+
 /// Whether `relative` names a root-level file the post-step writes
 pub(super) fn is_owned(relative: &str) -> bool {
     let parts: Vec<&str> = Path::new(relative)
@@ -281,7 +300,7 @@ impl Tool for ReadFile {
         }
 
         let mut bytes = Vec::new();
-        let read = std::fs::File::open(&path)
+        let read = open_nofollow(&path)
             .and_then(|file| file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut bytes));
 
         if let Err(err) = read {
@@ -347,7 +366,15 @@ impl WriteFile {
                 return Err(format!("`{relative}` is not a regular file"));
             }
             Ok(_) if append => {
-                data = std::fs::read(&path).map_err(|err| format!("cannot read: {err}"))?;
+                let mut existing = Vec::new();
+
+                open_nofollow(&path)
+                    .and_then(|file| {
+                        file.take(MAX_WRITE_BYTES as u64 + 1)
+                            .read_to_end(&mut existing)
+                    })
+                    .map_err(|err| format!("cannot read: {err}"))?;
+                data = existing;
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -460,6 +487,10 @@ impl Tool for RunCommand {
                  them",
                 result.unsafe_entries
             );
+        }
+
+        if let Some(error) = &result.error {
+            let _ = writeln!(out, "error: {error}");
         }
 
         let _ = write!(

@@ -223,6 +223,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "ignore",
+ "libc",
  "psl",
  "regex",
  "reqwest",

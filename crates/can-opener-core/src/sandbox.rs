@@ -11,7 +11,11 @@
 //! CPU and PID limits, the host user, and DNS pointed at nothing so names resolve only through the
 //! proxy. Images and registries are checked against the stack tables before anything starts
 //!
-//! The proxy image is built once from a pinned Alpine release and tinyproxy version
+//! The builder is paused (`docker pause`) whenever no command runs, so host-side readers and
+//! writers of the build folder see a frozen tree; each [`Sandbox::exec`] unpauses it first and
+//! polls the folder size while it runs
+//!
+//! The proxy image is built once from a pinned Alpine release (by digest) and tinyproxy version
 //! ([`PROXY_IMAGE`]); bump [`ALPINE_BASE`] and [`TINYPROXY_VERSION`] together when updating the pin
 //! (`apk policy tinyproxy` inside the Alpine image lists the available versions)
 //!
@@ -41,7 +45,8 @@ use crate::{Error, Result};
 pub const OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// Alpine release the proxy image is built on (pinned)
-pub const ALPINE_BASE: &str = "alpine:3.25";
+pub const ALPINE_BASE: &str =
+    "alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e";
 /// tinyproxy package version installed in the proxy image (pinned, matches [`ALPINE_BASE`])
 pub const TINYPROXY_VERSION: &str = "1.11.3-r0";
 /// Local tag of the proxy image, built on first use and reused afterwards
@@ -58,6 +63,7 @@ const EXEC_GRACE: Duration = Duration::from_secs(3);
 const LONGEST_ID: usize = 40;
 const DEFAULT_WORK_CAP: u64 = 5 * 1024 * 1024 * 1024;
 const LISTED_UNSAFE: usize = 5;
+const SIZE_POLL: Duration = Duration::from_secs(2);
 
 /// Tunables for a sandbox
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,10 +73,9 @@ pub struct SandboxOptions {
     pub memory: String,
     /// CPUs the builder may use, as `docker run --cpus` takes it (default `4`)
     pub cpus: String,
-    /// Largest the build folder may grow, in bytes, checked after every exec (default 5 GB)
+    /// Largest the build folder may grow, in bytes, polled every two seconds during an exec and
+    /// checked after it (default 5 GB)
     pub max_work_bytes: u64,
-    /// Image the proxy container runs (default [`PROXY_IMAGE`], built locally when missing)
-    pub proxy_image: String,
     /// How long to wait for the proxy to accept connections
     pub ready_timeout: Duration,
 }
@@ -81,7 +86,6 @@ impl Default for SandboxOptions {
             memory: "4g".to_owned(),
             cpus: "4".to_owned(),
             max_work_bytes: DEFAULT_WORK_CAP,
-            proxy_image: PROXY_IMAGE.to_owned(),
             ready_timeout: READY_TIMEOUT,
         }
     }
@@ -104,6 +108,9 @@ pub struct ExecResult {
     pub unsafe_entries: usize,
     /// Size of the build folder after the command, in bytes
     pub work_bytes: u64,
+    /// Set when the command was stopped for a sandbox reason other than its timeout, such as the
+    /// build folder outgrowing its size cap; the output above is what it produced until then
+    pub error: Option<String>,
 }
 
 /// A running sandbox: internal network, proxy, and builder container
@@ -111,6 +118,8 @@ pub struct ExecResult {
 pub struct Sandbox {
     run_id: String,
     torn_down: AtomicBool,
+    closing: AtomicBool,
+    paused: AtomicBool,
     dirs: Mutex<Option<(tempfile::TempDir, tempfile::TempDir)>>,
     builder_args: Vec<String>,
     build_dir: PathBuf,
@@ -180,12 +189,7 @@ impl Sandbox {
         let user = if podman {
             None
         } else {
-            Some(host_user(&build_dir).ok_or_else(|| {
-                Error::Sandbox(
-                    "cannot determine the host user of the build folder; refusing to run the builder as root"
-                        .to_owned(),
-                )
-            })?)
+            Some(host_user(&build_dir)?)
         };
         let spec_copy = tempfile::Builder::new()
             .prefix("canopener-spec-")
@@ -211,6 +215,8 @@ impl Sandbox {
         let sandbox = Self {
             run_id: run_id.to_owned(),
             torn_down: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             dirs: Mutex::new(Some((spec_copy, cfg))),
             builder_args,
             build_dir,
@@ -238,7 +244,7 @@ impl Sandbox {
         // A crashed earlier attempt may have left containers behind
         Self::cleanup_stale(id).await?;
 
-        ensure_proxy_image(&options.proxy_image).await?;
+        ensure_proxy_image().await?;
         docker_ok(&network_create_args(id), CONTROL_TIMEOUT).await?;
 
         let subnet = docker(&network_subnet_args(id), CONTROL_TIMEOUT)
@@ -246,7 +252,13 @@ impl Sandbox {
             .stdout
             .split_whitespace()
             .next()
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::Sandbox(
+                    "cannot read the subnet of the internal network, so the proxy cannot be restricted to it"
+                        .to_owned(),
+                )
+            })?;
 
         std::fs::write(
             cfg_path.join("whitelist"),
@@ -254,18 +266,40 @@ impl Sandbox {
         )?;
         std::fs::write(
             cfg_path.join("tinyproxy.conf"),
-            tinyproxy_conf(subnet.as_deref()),
+            tinyproxy_conf(Some(&subnet))?,
         )?;
         open_up_files(cfg_path)?;
 
-        docker_ok(
-            &proxy_run_args(id, cfg_path, &options.proxy_image)?,
-            PULL_TIMEOUT,
-        )
-        .await?;
+        docker_ok(&proxy_run_args(id, cfg_path, PROXY_IMAGE)?, PULL_TIMEOUT).await?;
         docker_ok(&network_connect_args(id), CONTROL_TIMEOUT).await?;
         self.wait_for_proxy(options.ready_timeout).await?;
         docker_ok(&self.builder_args, PULL_TIMEOUT).await?;
+        self.pause().await?;
+
+        Ok(())
+    }
+
+    /// Freeze the builder so nothing it started runs while the host reads or writes the folder
+    async fn pause(&self) -> Result<()> {
+        docker_ok(
+            &strings(&["pause", &build_name(&self.run_id)]),
+            CONTROL_TIMEOUT,
+        )
+        .await?;
+        self.paused.store(true, Ordering::SeqCst);
+
+        Ok(())
+    }
+
+    async fn unpause(&self) -> Result<()> {
+        if self.paused.load(Ordering::SeqCst) {
+            docker_ok(
+                &strings(&["unpause", &build_name(&self.run_id)]),
+                CONTROL_TIMEOUT,
+            )
+            .await?;
+            self.paused.store(false, Ordering::SeqCst);
+        }
 
         Ok(())
     }
@@ -311,21 +345,32 @@ impl Sandbox {
 
     /// Run `cmd` in the builder under `sh -c`, killing it after `timeout`
     ///
-    /// The command runs as `timeout -s KILL <secs> sh -c <cmd>` when the image has `timeout`. On a
-    /// timeout (that one, or the host-side deadline a few seconds later) the builder is killed,
-    /// removed and recreated with the same arguments, so nothing the command started survives,
-    /// whatever it did to its environment or process group. The recreated builder has a fresh
-    /// `/tmp`; the build folder is untouched. Commands run one at a time
+    /// The builder is unpaused for the command and paused again afterwards, so the build folder is
+    /// frozen whenever this is not running. The command runs as `timeout -s KILL <secs> sh -c
+    /// <cmd>` when the image has `timeout`. On a timeout (that one, or the host-side deadline a
+    /// few seconds later) the builder is killed, removed and recreated with the same arguments,
+    /// so nothing the command started survives, whatever it did to its environment or process
+    /// group. The recreated builder has a fresh `/tmp`; the build folder is untouched. Commands
+    /// run one at a time
     ///
-    /// Output beyond [`OUTPUT_LIMIT`] per stream keeps its head and tail with a marker between.
-    /// After the command, the build folder is measured and scanned (see [`ExecResult`])
+    /// The build folder is measured every two seconds while the command runs; past the size cap
+    /// the builder is reset the same way and the result carries [`ExecResult::error`]. Output
+    /// beyond [`OUTPUT_LIMIT`] per stream keeps its head and tail with a marker between. After
+    /// the command, the build folder is measured and scanned (see [`ExecResult`])
     ///
     /// # Errors
     ///
-    /// Returns an error when the `docker` client cannot be run, the builder cannot be recreated
-    /// after a timeout, or the build folder grew past the size cap
+    /// Returns an error when the sandbox was torn down, the `docker` client cannot be run, or the
+    /// builder cannot be paused, unpaused or recreated
     pub async fn exec(&self, cmd: &str, timeout: Duration) -> Result<ExecResult> {
         let _turn = self.exec_lock.lock().await;
+
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(Error::Sandbox("the sandbox was torn down".to_owned()));
+        }
+
+        self.unpause().await?;
+
         let secs = timeout.as_secs().max(1);
         let started = Instant::now();
         let mut child = Command::new("docker")
@@ -338,42 +383,70 @@ impl Sandbox {
             .map_err(spawn_error)?;
         let stdout = tokio::spawn(capture(child.stdout.take()));
         let stderr = tokio::spawn(capture(child.stderr.take()));
+        let monitor = tokio::spawn(watch_size(self.build_dir.clone(), self.max_work_bytes));
+        let monitor_stop = monitor.abort_handle();
 
-        let waited =
-            tokio::time::timeout(Duration::from_secs(secs) + EXEC_GRACE, child.wait()).await;
-        let (code, host_timed_out) = if let Ok(status) = waited {
-            (status?.code().unwrap_or(-1), false)
-        } else {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-
-            (-1, true)
+        let waited = tokio::select! {
+            waited = tokio::time::timeout(Duration::from_secs(secs) + EXEC_GRACE, child.wait()) => {
+                Waited::Finished(waited)
+            }
+            grown = monitor => Waited::Grew(grown.unwrap_or(self.max_work_bytes)),
         };
-        let timed_out =
-            host_timed_out || (code == 137 && started.elapsed() >= Duration::from_secs(secs));
 
-        if timed_out {
+        monitor_stop.abort();
+
+        let mut breach = None;
+        let (code, host_timed_out) = match waited {
+            Waited::Finished(Ok(status)) => (status?.code().unwrap_or(-1), false),
+            Waited::Finished(Err(_)) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+
+                (-1, true)
+            }
+            Waited::Grew(bytes) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+
+                breach = Some(bytes);
+
+                (-1, false)
+            }
+        };
+        let timed_out = breach.is_none()
+            && (host_timed_out || (code == 137 && started.elapsed() >= Duration::from_secs(secs)));
+
+        if timed_out || breach.is_some() {
             self.reset_builder().await?;
         }
 
+        self.pause().await?;
+
         let stdout = stdout.await.unwrap_or_default();
         let stderr = stderr.await.unwrap_or_default();
-        let scan = scan_dir(&self.build_dir).await?;
-
-        if scan.bytes > self.max_work_bytes {
-            return Err(Error::Sandbox(format!(
-                "the build folder grew to {} bytes, over the {} byte limit",
-                scan.bytes, self.max_work_bytes
-            )));
-        }
+        let scan = scan_dir(&self.build_dir, Some(self.max_work_bytes)).await?;
+        let error = if breach.is_some() || scan.bytes > self.max_work_bytes {
+            Some(format!(
+                "the build folder grew past the {} byte limit, so the command was stopped; \
+                 delete files to get under it",
+                self.max_work_bytes
+            ))
+        } else {
+            None
+        };
 
         Ok(ExecResult {
             stdout,
             stderr,
-            exit_code: if timed_out { -1 } else { code },
+            exit_code: if timed_out || error.is_some() {
+                -1
+            } else {
+                code
+            },
             timed_out,
             unsafe_entries: scan.unsafe_entries,
             work_bytes: scan.bytes,
+            error,
         })
     }
 
@@ -381,9 +454,15 @@ impl Sandbox {
     async fn reset_builder(&self) -> Result<()> {
         let name = build_name(&self.run_id);
 
+        // A teardown in progress must not find a fresh builder behind its back
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(Error::Sandbox("the sandbox was torn down".to_owned()));
+        }
+
         let _ = docker(&strings(&["kill", &name]), CONTROL_TIMEOUT).await;
         let _ = docker(&strings(&["rm", "-f", &name]), CONTROL_TIMEOUT).await;
 
+        self.paused.store(false, Ordering::SeqCst);
         docker_ok(&self.builder_args, PULL_TIMEOUT).await.map(drop)
     }
 
@@ -397,7 +476,7 @@ impl Sandbox {
     ///
     /// Returns [`Error::Sandbox`] naming the first offenders, or an I/O error
     pub fn scan_build_dir(path: &Path) -> Result<()> {
-        let scan = scan_dir_blocking(path)?;
+        let scan = scan_dir_blocking(path, None)?;
 
         if scan.unsafe_entries == 0 {
             Ok(())
@@ -412,6 +491,10 @@ impl Sandbox {
 
     /// Remove the containers, the network, and the temp folders; safe to call again
     ///
+    /// Takes the exec turn, so a running command ends first (the builder is removed to end it),
+    /// and no timeout reset can recreate the builder afterwards: later [`Sandbox::exec`] calls
+    /// fail
+    ///
     /// The sandbox counts as torn down only once cleanup succeeded, so [`Drop`] retries a failed
     /// one
     ///
@@ -420,6 +503,16 @@ impl Sandbox {
     /// Returns [`Error::Sandbox`] when Docker refuses a removal for a reason other than the
     /// resource being gone already; everything is still attempted
     pub async fn teardown(&self) -> Result<()> {
+        self.closing.store(true, Ordering::SeqCst);
+
+        // End a running command rather than wait out its timeout; removal works on a paused
+        // builder too, and the cleanup below repeats it under the lock
+        let _ = docker(
+            &strings(&["rm", "-f", &build_name(&self.run_id)]),
+            CONTROL_TIMEOUT,
+        )
+        .await;
+        let _turn = self.exec_lock.lock().await;
         let result = Self::cleanup_stale(&self.run_id).await;
 
         if result.is_ok() {
@@ -666,12 +759,13 @@ fn proxy_dockerfile() -> String {
 }
 
 /// Build the proxy image once; later starts reuse it
-async fn ensure_proxy_image(image: &str) -> Result<()> {
+async fn ensure_proxy_image() -> Result<()> {
+    let image = PROXY_IMAGE;
     let present = docker(&strings(&["image", "inspect", image]), CONTROL_TIMEOUT)
         .await?
         .success;
 
-    if present || image != PROXY_IMAGE {
+    if present {
         return Ok(());
     }
 
@@ -835,20 +929,31 @@ fn whitelist_file(hosts: &[String]) -> Result<String> {
 }
 
 /// Tinyproxy 1.11 config: whitelist-only filtering on the URL, HTTPS tunnels to port 443 only
-fn tinyproxy_conf(subnet: Option<&str>) -> String {
+///
+/// Without an `Allow` line tinyproxy serves every client, so a missing or malformed subnet is an
+/// error rather than an open proxy
+fn tinyproxy_conf(subnet: Option<&str>) -> Result<String> {
+    let subnet = subnet
+        .filter(|subnet| {
+            !subnet.is_empty()
+                && subnet
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':' || b == b'/')
+        })
+        .ok_or_else(|| {
+            Error::Sandbox("the internal network subnet is unknown or malformed".to_owned())
+        })?;
     let mut conf =
         format!("User nobody\nGroup nobody\nPort {PROXY_PORT}\nListen 0.0.0.0\nTimeout 600\n");
 
-    if let Some(subnet) = subnet {
-        let _ = writeln!(conf, "Allow {subnet}");
-    }
+    let _ = writeln!(conf, "Allow {subnet}");
 
     conf.push_str(
         "FilterDefaultDeny Yes\nFilter \"/cfg/whitelist\"\nFilterURLs Yes\nFilterType ere\n\
          FilterCaseSensitive No\nConnectPort 443\nLogLevel Info\n",
     );
 
-    conf
+    Ok(conf)
 }
 
 #[derive(Debug, Default)]
@@ -858,20 +963,49 @@ struct DirScan {
     examples: Vec<String>,
 }
 
-async fn scan_dir(path: &Path) -> Result<DirScan> {
+enum Waited {
+    Finished(
+        std::result::Result<std::io::Result<std::process::ExitStatus>, tokio::time::error::Elapsed>,
+    ),
+    Grew(u64),
+}
+
+/// Poll the folder size until it passes `limit`, then return the size seen
+async fn watch_size(path: PathBuf, limit: u64) -> u64 {
+    loop {
+        tokio::time::sleep(SIZE_POLL).await;
+
+        // An unreadable folder is for the final scan to report
+        if let Ok(scan) = scan_dir(&path, Some(limit)).await
+            && scan.bytes > limit
+        {
+            return scan.bytes;
+        }
+    }
+}
+
+async fn scan_dir(path: &Path, limit: Option<u64>) -> Result<DirScan> {
     let path = path.to_path_buf();
 
-    tokio::task::spawn_blocking(move || scan_dir_blocking(&path))
+    tokio::task::spawn_blocking(move || scan_dir_blocking(&path, limit))
         .await
         .map_err(|err| Error::Sandbox(format!("build folder scan failed: {err}")))?
 }
 
 /// Total size of regular files under `path`, plus the symlinks and hard-linked files in it
-fn scan_dir_blocking(path: &Path) -> Result<DirScan> {
+///
+/// With a `limit` the walk stops as soon as the total passes it, so a huge tree costs no more than
+/// the cap does (the unsafe-entry count is then partial, which only matters for a breach). Sizes
+/// are the larger of the apparent and the allocated size, so sparse files cannot hide
+fn scan_dir_blocking(path: &Path, limit: Option<u64>) -> Result<DirScan> {
     let mut scan = DirScan::default();
     let mut pending = vec![path.to_path_buf()];
 
     while let Some(dir) = pending.pop() {
+        if limit.is_some_and(|limit| scan.bytes > limit) {
+            break;
+        }
+
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let meta = std::fs::symlink_metadata(entry.path())?;
@@ -897,12 +1031,24 @@ fn scan_dir_blocking(path: &Path) -> Result<DirScan> {
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
-                scan.bytes += meta.len();
+                scan.bytes += file_size(&meta);
             }
         }
     }
 
     Ok(scan)
+}
+
+#[cfg(unix)]
+fn file_size(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+
+    meta.len().max(meta.blocks() * 512)
+}
+
+#[cfg(not(unix))]
+fn file_size(meta: &std::fs::Metadata) -> u64 {
+    meta.len()
 }
 
 #[cfg(unix)]
@@ -1042,17 +1188,28 @@ async fn docker_is_podman() -> Result<bool> {
 ///
 /// Rootless Podman maps the container's root to the host user already, so it gets no `--user`
 #[cfg(unix)]
-fn host_user(build_dir: &Path) -> Option<String> {
+fn host_user(build_dir: &Path) -> Result<String> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let meta = std::fs::metadata(build_dir).ok()?;
+    let meta = std::fs::metadata(build_dir).map_err(|err| {
+        Error::Sandbox(format!("cannot read the owner of the build folder: {err}"))
+    })?;
 
-    Some(format!("{}:{}", meta.uid(), meta.gid()))
+    if meta.uid() == 0 {
+        return Err(Error::Sandbox(
+            "refusing to run the builder as root; run Can-Opener as a non-root user".to_owned(),
+        ));
+    }
+
+    Ok(format!("{}:{}", meta.uid(), meta.gid()))
 }
 
 #[cfg(not(unix))]
-fn host_user(_build_dir: &Path) -> Option<String> {
-    None
+fn host_user(_build_dir: &Path) -> Result<String> {
+    Err(Error::Sandbox(
+        "cannot determine the host user of the build folder; refusing to run the builder as root"
+            .to_owned(),
+    ))
 }
 
 /// Make a temp folder readable by the container users
@@ -1106,6 +1263,7 @@ mod tests {
             image: image.to_owned(),
             test_cmd: "true".to_owned(),
             registries: registries.iter().map(|host| (*host).to_owned()).collect(),
+            languages: Vec::new(),
             guidance: String::new(),
             notes: Vec::new(),
         }
@@ -1328,7 +1486,7 @@ mod tests {
 
     #[test]
     fn tinyproxy_config_is_whitelist_only() {
-        let conf = tinyproxy_conf(Some("172.20.0.0/16"));
+        let conf = tinyproxy_conf(Some("172.20.0.0/16")).unwrap();
 
         for line in [
             "Port 8888",
@@ -1343,7 +1501,10 @@ mod tests {
             assert!(conf.lines().any(|have| have == line), "{line}");
         }
 
-        assert!(!tinyproxy_conf(None).contains("Allow"));
+        assert!(tinyproxy_conf(Some("172.20.0.0/16")).is_ok());
+        assert!(tinyproxy_conf(None).is_err());
+        assert!(tinyproxy_conf(Some("")).is_err());
+        assert!(tinyproxy_conf(Some("1.2.3.4/16\nAllow 0.0.0.0/0")).is_err());
     }
 
     #[cfg(unix)]
@@ -1372,10 +1533,24 @@ mod tests {
         std::fs::hard_link(root.join("sub/a.txt"), root.join("b.txt")).unwrap();
         assert!(Sandbox::scan_build_dir(root).is_err());
 
-        let scan = super::scan_dir_blocking(root).unwrap();
+        let scan = super::scan_dir_blocking(root, None).unwrap();
 
         assert_eq!(scan.unsafe_entries, 2);
-        assert_eq!(scan.bytes, 10);
+        assert!(scan.bytes >= 10);
+
+        let capped = super::scan_dir_blocking(root, Some(1)).unwrap();
+
+        assert!(capped.bytes > 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_owned_build_folders_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Owned by the test user, never root
+        assert!(super::host_user(dir.path()).is_ok());
+        assert!(super::host_user(Path::new("/")).is_err());
     }
 
     #[test]
@@ -1799,7 +1974,147 @@ mod tests {
             )
             .await;
 
-        assert!(matches!(big, Err(Error::Sandbox(_))), "{big:?}");
+        let big = big.unwrap();
+
+        assert!(big.error.is_some(), "{big:?}");
+        assert_ne!(big.exit_code, 0);
+
+        // One exec that keeps writing is stopped while it runs, not after
+        let started = std::time::Instant::now();
+        let flood = sandbox
+            .exec(
+                "rm -f /work/big; head -c 900000000 /dev/zero > /work/flood; sleep 60",
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
+
+        assert!(flood.error.is_some(), "{flood:?}");
+        assert!(started.elapsed() < Duration::from_secs(40));
+
+        let cleaned = sh(&sandbox, "rm -f /work/flood /work/big").await;
+
+        assert!(cleaned.error.is_none(), "{cleaned:?}");
+
+        sandbox.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker and internet; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn the_builder_is_paused_between_execs_and_teardown_is_final() {
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        let id = unique_id("pause");
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+
+        let sandbox = Sandbox::launch(
+            &id,
+            &stack("curlimages/curl:latest", &[]),
+            spec.path(),
+            build.path(),
+            &SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+        let state = |id: String| async move {
+            let out = tokio::process::Command::new("docker")
+                .args([
+                    "inspect",
+                    "-f",
+                    "{{.State.Paused}}",
+                    &format!("canopener-build-{id}"),
+                ])
+                .output()
+                .await
+                .unwrap();
+
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        assert_eq!(state(id.clone()).await, "true");
+
+        // A background writer keeps going only while an exec runs
+        let started = sh(
+            &sandbox,
+            "(while true; do date +%s%N >> /work/tick; sleep 0.1; done) &",
+        )
+        .await;
+
+        assert_eq!(started.exit_code, 0, "{started:?}");
+        assert_eq!(state(id.clone()).await, "true");
+
+        let first = std::fs::metadata(build.path().join("tick")).unwrap().len();
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_eq!(
+            std::fs::metadata(build.path().join("tick")).unwrap().len(),
+            first
+        );
+
+        sandbox.teardown().await.unwrap();
+
+        assert!(sandbox.exec("true", Duration::from_secs(5)).await.is_err());
+        assert_eq!(leftovers(&id).await.trim(), "");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker and internet; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn connect_passes_only_whitelisted_hosts_on_443() {
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        let id = unique_id("conn");
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+
+        let sandbox = Sandbox::launch(
+            &id,
+            &stack("curlimages/curl:latest", &["registry.npmjs.org"]),
+            spec.path(),
+            build.path(),
+            &SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Raw CONNECT requests; the status line is the first line of the proxy's answer
+        let connect = |target: &'static str| {
+            format!(
+                "curl -sS -m 20 -o /dev/null -w '%{{http_code}}' --proxytunnel -x \"$HTTPS_PROXY\" \
+             https://{target}/ || true"
+            )
+        };
+
+        let ok = sh(&sandbox, &connect("registry.npmjs.org:443")).await;
+
+        assert!(
+            ok.stdout.starts_with('2') || ok.stdout.starts_with('3'),
+            "{ok:?}"
+        );
+
+        for denied in [
+            "example.com:443",
+            "1.1.1.1:443",
+            "registry.npmjs.org:22",
+            "registry.npmjs.org.evil.com:443",
+        ] {
+            // curl reports the proxy's refusal as 000 plus a CONNECT error, never a 2xx or 3xx
+            let out = sh(&sandbox, &connect(denied)).await;
+
+            assert!(
+                !out.stdout.starts_with('2') && !out.stdout.starts_with('3'),
+                "{denied} must be denied: {out:?}"
+            );
+        }
 
         sandbox.teardown().await.unwrap();
     }

@@ -130,6 +130,7 @@ impl BuildSandbox for FakeSandbox {
             timed_out: false,
             unsafe_entries: self.0.unsafe_entries.load(Ordering::SeqCst),
             work_bytes: 0,
+            error: None,
         })
     }
 
