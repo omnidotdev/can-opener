@@ -19,6 +19,9 @@ pub enum Error {
     /// A policy check blocked the run
     #[error("blocked: {0}")]
     Blocked(String),
+    /// The model settings or credentials cannot be used
+    #[error("model config: {0}")]
+    Config(String),
     /// The model refused the request
     #[error("model refused ({category}): {explanation}")]
     Refusal {

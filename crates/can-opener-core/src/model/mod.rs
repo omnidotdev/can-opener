@@ -1,5 +1,8 @@
 //! Model providers
 
+pub mod messages;
+mod sse;
+
 /// Which model API a run talks to
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,9 +204,30 @@ impl Credentials {
     }
 }
 
+/// Build the provider for a config (`OpenaiCompatible` returns an error until Task 2.3 lands)
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Config`] for an unsupported provider or missing Anthropic credentials,
+/// and [`crate::Error::Http`] when the HTTP client cannot be built
+pub fn provider_for(
+    config: &ModelConfig,
+    credentials: Credentials,
+) -> crate::Result<Box<dyn Provider>> {
+    match config.provider {
+        ProviderKind::Anthropic | ProviderKind::Synapse => Ok(Box::new(
+            messages::MessagesClient::new(config, credentials)?,
+        )),
+        ProviderKind::OpenaiCompatible => Err(crate::Error::Config(
+            "the openai_compatible provider is not supported yet".to_owned(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Credentials, Effort, ModelConfig, ProviderKind, Secret, Usage};
+    use super::{Credentials, Effort, ModelConfig, ProviderKind, Secret, Usage, provider_for};
+    use crate::Error;
 
     #[test]
     fn default_config_targets_anthropic_with_fallbacks() {
@@ -282,5 +306,51 @@ mod tests {
 
         assert!(!format!("{api_key:?}").contains("sk-ant-hidden"));
         assert!(!format!("{bearer:?}").contains("tok-hidden"));
+    }
+
+    fn key() -> Credentials {
+        Credentials::ApiKey(Secret::new("sk-ant-key"))
+    }
+
+    #[test]
+    fn provider_for_anthropic_uses_the_messages_api() {
+        let provider = provider_for(&ModelConfig::default(), key()).unwrap();
+
+        assert_eq!(provider.id(), "anthropic:claude-opus-5-5");
+    }
+
+    #[test]
+    fn provider_for_synapse_uses_the_messages_api() {
+        let config = ModelConfig {
+            provider: ProviderKind::Synapse,
+            base_url: "https://synapse.example".to_owned(),
+            ..ModelConfig::default()
+        };
+
+        let provider = provider_for(&config, key()).unwrap();
+
+        assert_eq!(provider.id(), "synapse:claude-opus-5-5");
+    }
+
+    #[test]
+    fn provider_for_openai_compatible_is_not_supported_yet() {
+        let config = ModelConfig {
+            provider: ProviderKind::OpenaiCompatible,
+            ..ModelConfig::default()
+        };
+
+        assert!(matches!(
+            provider_for(&config, key()),
+            Err(Error::Config(_))
+        ));
+    }
+
+    #[test]
+    fn provider_for_anthropic_requires_credentials() {
+        let err = provider_for(&ModelConfig::default(), Credentials::None)
+            .err()
+            .unwrap();
+
+        assert!(err.to_string().contains("ANTHROPIC_API_KEY"));
     }
 }
