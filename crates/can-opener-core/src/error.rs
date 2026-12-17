@@ -1,0 +1,63 @@
+//! Core error type
+
+/// Core errors
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The user has not accepted the terms
+    #[error("terms not accepted (run `can-opener terms --accept`)")]
+    TermsNotAccepted,
+    /// The user declined a required attestation
+    #[error("attestation declined")]
+    AttestationDeclined,
+    /// A policy check blocked the run
+    #[error("blocked: {0}")]
+    Blocked(String),
+    /// The model refused the request
+    #[error("model refused ({category}): {explanation}")]
+    Refusal {
+        /// Refusal category reported by the model
+        category: String,
+        /// Explanation reported by the model
+        explanation: String,
+    },
+    /// The model API returned an error response
+    #[error("model API error {status}: {message}")]
+    Api {
+        /// HTTP status code
+        status: u16,
+        /// Error message from the API
+        message: String,
+    },
+    /// The build sandbox failed
+    #[error("sandbox: {0}")]
+    Sandbox(String),
+    /// A pipeline stage failed
+    #[error("stage {stage} failed: {reason}")]
+    Stage {
+        /// Stage name
+        stage: &'static str,
+        /// Failure reason
+        reason: String,
+    },
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+}
+
+/// Core result type
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn terms_not_accepted_mentions_accept_command() {
+        let message = Error::TermsNotAccepted.to_string();
+
+        assert!(message.contains("can-opener terms --accept"));
+    }
+}
