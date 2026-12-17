@@ -1,5 +1,3 @@
-#![allow(clippy::assert_is_empty)]
-
 use std::io::Write as _;
 use std::path::Path;
 
@@ -51,6 +49,8 @@ fn offline(cache: &Path) -> ScoutConfig {
         github_token: None,
         cache_dir: cache.to_path_buf(),
         now: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        allow_file_protocol: false,
+        max_source_bytes: 1024 * 1024,
     }
 }
 
@@ -305,6 +305,7 @@ fn git(dir: &Path, args: &[&str]) {
 #[tokio::test]
 async fn clones_a_file_url_repository() {
     if !git_available() {
+        eprintln!("skipping: git is not installed");
         return;
     }
     let scratch = tempfile::tempdir().unwrap();
@@ -331,7 +332,12 @@ async fn clones_a_file_url_repository() {
     let cache = tempfile::tempdir().unwrap();
     let run_dir = make_run(runs.path(), repo(&format!("file://{}", bare.display())));
 
-    let report = run(&run_dir, &offline(cache.path())).await.unwrap();
+    let config = ScoutConfig {
+        allow_file_protocol: true,
+        ..offline(cache.path())
+    };
+
+    let report = run(&run_dir, &config).await.unwrap();
 
     assert!(runs.path().join("study/source/LICENSE").is_file());
     assert_eq!(report.license.id.as_deref(), Some("MIT"));
@@ -340,6 +346,7 @@ async fn clones_a_file_url_repository() {
 #[tokio::test]
 async fn clone_failure_is_a_stage_error() {
     if !git_available() {
+        eprintln!("skipping: git is not installed");
         return;
     }
     let base = tempfile::tempdir().unwrap();
@@ -347,8 +354,12 @@ async fn clone_failure_is_a_stage_error() {
     let cache = tempfile::tempdir().unwrap();
     let missing = format!("file://{}/missing.git", base.path().display());
     let run_dir = make_run(runs.path(), repo(&missing));
+    let config = ScoutConfig {
+        allow_file_protocol: true,
+        ..offline(cache.path())
+    };
 
-    let err = run(&run_dir, &offline(cache.path())).await.unwrap_err();
+    let err = run(&run_dir, &config).await.unwrap_err();
 
     assert!(matches!(err, Error::Stage { stage: "scout", .. }), "{err}");
     assert!(!runs.path().join("study/source").exists());
@@ -412,7 +423,7 @@ async fn fresh_cache_skips_the_request_and_expired_cache_refetches() {
 
     assert_eq!(first.len(), 3);
     assert_eq!(cached, first);
-    assert!(warnings.is_empty());
+    assert_eq!(warnings.len(), 0);
     assert_eq!(refetched, first);
     // the server's expect(2) is verified on drop: one fetch, one cache hit, one refetch
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -427,7 +438,7 @@ async fn network_failure_warns_and_continues_with_no_alternatives() {
 
     let report = run(&run_dir, &offline(cache.path())).await.unwrap();
 
-    assert!(report.alternatives.is_empty());
+    assert_eq!(report.alternatives.len(), 0);
     assert!(
         report
             .warnings
@@ -535,25 +546,138 @@ fn page_title_and_description_are_extracted() {
 }
 
 #[test]
-fn robots_rules_are_parsed() {
-    assert!(alternatives::robots_disallows_root(
-        "User-agent: *\nDisallow: /\n"
+fn robots_disallow_all_and_path_rules() {
+    assert!(!alternatives::robots_allows(
+        "User-agent: *\nDisallow: /\n",
+        "/"
     ));
-    assert!(alternatives::robots_disallows_root(
-        "User-agent: can-opener\nDisallow: /\n"
+    assert!(!alternatives::robots_allows(
+        "User-agent: *\nDisallow: /admin\n",
+        "/admin/x"
     ));
-    assert!(!alternatives::robots_disallows_root(
-        "User-agent: *\nDisallow: /admin\n"
+    assert!(alternatives::robots_allows(
+        "User-agent: *\nDisallow: /admin\n",
+        "/pricing"
     ));
-    assert!(!alternatives::robots_disallows_root(
-        "User-agent: otherbot\nDisallow: /\n"
+    assert!(alternatives::robots_allows(
+        "User-agent: *\nDisallow:\n",
+        "/"
     ));
-    assert!(!alternatives::robots_disallows_root(
-        "User-agent: *\nDisallow:\n"
+    assert!(alternatives::robots_allows("", "/"));
+}
+
+#[test]
+fn robots_longest_match_and_allow_override() {
+    let robots = "User-agent: *\nDisallow: /\nAllow: /public\n";
+
+    assert!(alternatives::robots_allows(robots, "/public/page"));
+    assert!(!alternatives::robots_allows(robots, "/private"));
+    // equal length: Allow wins
+    assert!(alternatives::robots_allows(
+        "User-agent: *\nDisallow: /a\nAllow: /a\n",
+        "/a"
     ));
-    assert!(!alternatives::robots_disallows_root(
-        "User-agent: otherbot\nDisallow: /\n\nUser-agent: *\nAllow: /\n"
+    // longer Disallow beats shorter Allow
+    assert!(!alternatives::robots_allows(
+        "User-agent: *\nAllow: /a\nDisallow: /a/b\n",
+        "/a/b/c"
     ));
+}
+
+#[test]
+fn robots_wildcards_and_end_anchor() {
+    let robots = "User-agent: *\nDisallow: /*.json$\nDisallow: /tmp*/cache\n";
+
+    assert!(!alternatives::robots_allows(robots, "/data/x.json"));
+    assert!(alternatives::robots_allows(robots, "/data/x.json.html"));
+    assert!(!alternatives::robots_allows(robots, "/tmp42/cache"));
+    assert!(alternatives::robots_allows(robots, "/other"));
+}
+
+#[test]
+fn robots_specific_group_overrides_star() {
+    let robots = "User-agent: *\nDisallow: /\n\nUser-agent: can-opener\nDisallow: /secret\n";
+
+    assert!(alternatives::robots_allows(robots, "/"));
+    assert!(!alternatives::robots_allows(robots, "/secret/a"));
+    let other = "User-agent: otherbot\nDisallow: /\n\nUser-agent: *\nAllow: /\n";
+    assert!(alternatives::robots_allows(other, "/"));
+}
+
+#[test]
+fn robots_bom_and_comments_are_tolerated() {
+    let robots = "\u{feff}User-agent: * # everyone\nDisallow: / # all\n";
+
+    assert!(!alternatives::robots_allows(robots, "/"));
+}
+
+async fn robots_server(status: u16, body: &str, page_calls: u64) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dataset.tar.gz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(dataset()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/robots.txt"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/app/home"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<title>x</title>"))
+        .expect(page_calls)
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn run_web(server: &MockServer) -> super::ScoutReport {
+    let runs = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let target = Target::Web {
+        url: format!("{}/app/home", server.uri()),
+    };
+    let run_dir = make_run(runs.path(), target);
+    run(&run_dir, &config_for(server, cache.path()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn robots_rule_is_checked_against_the_actual_page_path() {
+    let server = robots_server(200, "User-agent: *\nDisallow: /app\n", 0).await;
+
+    let report = run_web(&server).await;
+
+    assert!(report.warnings.iter().any(|w| w.contains("robots.txt")));
+}
+
+#[tokio::test]
+async fn robots_allow_override_permits_the_page() {
+    let server = robots_server(200, "User-agent: *\nDisallow: /app\nAllow: /app/home\n", 1).await;
+
+    let report = run_web(&server).await;
+
+    assert_eq!(report.warnings.len(), 0);
+}
+
+#[tokio::test]
+async fn robots_server_error_blocks_the_page_fetch() {
+    let server = robots_server(503, "", 0).await;
+
+    let report = run_web(&server).await;
+
+    assert!(report.warnings.iter().any(|w| w.contains("robots.txt")));
+}
+
+#[tokio::test]
+async fn robots_client_error_allows_the_page_fetch() {
+    let server = robots_server(404, "", 1).await;
+
+    let report = run_web(&server).await;
+
+    assert_eq!(report.warnings.len(), 0);
 }
 
 #[tokio::test]
@@ -591,7 +715,7 @@ async fn web_target_uses_page_hints_with_the_can_opener_agent() {
 
     assert_eq!(report.license.kind, LicenseKind::ProprietaryOrUnknown);
     assert!(!report.is_open_source);
-    assert!(report.forks.is_empty());
+    assert_eq!(report.forks.len(), 0);
     assert!(
         report
             .alternatives
@@ -665,7 +789,7 @@ async fn forks_are_listed_by_stars_with_the_token() {
     let (forks, warnings) =
         super::fetch_forks(&reqwest::Client::new(), &config, "acme", "widget").await;
 
-    assert!(warnings.is_empty());
+    assert_eq!(warnings.len(), 0);
     assert_eq!(forks[0].full_name, "b/widget");
     assert_eq!(forks[0].stars, 40);
     assert_eq!(forks[1].stars, 3);
@@ -686,7 +810,7 @@ async fn fork_failure_is_a_warning() {
     let (forks, warnings) =
         super::fetch_forks(&reqwest::Client::new(), &config, "acme", "widget").await;
 
-    assert!(forks.is_empty());
+    assert_eq!(forks.len(), 0);
     assert!(warnings[0].contains("HTTP 403"));
 }
 
@@ -699,4 +823,221 @@ fn run_directory_names_are_stable() {
         run_dir.dir(Stage::Scout).unwrap(),
         runs.path().join("scout")
     );
+}
+
+/// Tar bytes with raw entry names and types, bypassing the builder's path checks
+fn raw_tarball(entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, kind, data, link) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(*kind);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        if let Some(target) = link {
+            header.set_link_name(target).unwrap();
+        }
+        header.set_cksum();
+        builder.append(&header, *data).unwrap();
+    }
+    let tar_bytes = builder.into_inner().unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar_bytes).unwrap();
+    gz.finish().unwrap()
+}
+
+#[test]
+fn hostile_tarball_entries_are_ignored() {
+    let huge = format!("name: Huge\ndescription: {}\n", "x".repeat(2 * 1024 * 1024));
+    let bytes = raw_tarball(&[
+        (
+            "data/software/ok.yml",
+            tar::EntryType::Regular,
+            b"name: Fine\n",
+            None,
+        ),
+        (
+            "data/../software/up.yml",
+            tar::EntryType::Regular,
+            b"name: Up\n",
+            None,
+        ),
+        (
+            "/data/software/abs.yml",
+            tar::EntryType::Regular,
+            b"name: Abs\n",
+            None,
+        ),
+        (
+            "data/software/link.yml",
+            tar::EntryType::Symlink,
+            b"",
+            Some("/etc/passwd"),
+        ),
+        (
+            "data/software/huge.yml",
+            tar::EntryType::Regular,
+            huge.as_bytes(),
+            None,
+        ),
+    ]);
+
+    let entries = alternatives::parse_tarball(&bytes).unwrap();
+
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Fine"]);
+}
+
+#[test]
+fn tarball_with_too_many_entries_is_rejected() {
+    let files: Vec<(String, &str)> = (0..20_001)
+        .map(|i| (format!("d/other/{i}.txt"), ""))
+        .collect();
+    let borrowed: Vec<(&str, &str)> = files.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+
+    let err = alternatives::parse_tarball(&tarball(&borrowed)).unwrap_err();
+
+    assert!(err.contains("too many"), "{err}");
+}
+
+#[tokio::test]
+async fn empty_dataset_is_an_error_and_never_cached() {
+    let server = dataset_server(tarball(&[("d/README.md", "x")]), 1).await;
+    let cache = tempfile::tempdir().unwrap();
+    let config = config_for(&server, cache.path());
+
+    let (entries, warnings) = alternatives::load(&reqwest::Client::new(), &config).await;
+
+    assert_eq!(entries.len(), 0);
+    assert!(warnings[0].contains("no entries"), "{warnings:?}");
+    assert!(!cache.path().join("alternatives.json").exists());
+}
+
+#[test]
+fn git_stderr_credentials_are_redacted() {
+    let text = "fatal: unable to access 'https://user:secret@example.org/acme/widget.git/': nope\nfatal: git@example.org:acme/widget.git unreachable";
+
+    let redacted = super::redact_credentials(text);
+
+    assert!(!redacted.contains("secret"), "{redacted}");
+    assert!(!redacted.contains("user:"), "{redacted}");
+    assert!(redacted.contains("https://example.org/acme/widget.git"));
+    assert!(!redacted.contains("git@"), "{redacted}");
+}
+
+#[tokio::test]
+async fn oversize_clone_is_rejected() {
+    if !git_available() {
+        eprintln!("skipping: git is not installed");
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let bare = scratch.path().join("big.git");
+    let work = scratch.path().join("work");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    git(&bare, &["init", "--bare", "--quiet"]);
+    git(&work, &["init", "--quiet"]);
+    write(&work, "data.txt", &"x".repeat(4096));
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "--quiet", "-m", "init"]);
+    git(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            bare.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let runs = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let run_dir = make_run(runs.path(), repo(&format!("file://{}", bare.display())));
+    let config = ScoutConfig {
+        allow_file_protocol: true,
+        max_source_bytes: 100,
+        ..offline(cache.path())
+    };
+
+    let err = run(&run_dir, &config).await.unwrap_err();
+
+    assert!(err.to_string().contains("limit"), "{err}");
+    assert!(!runs.path().join("study/source").exists());
+}
+
+#[tokio::test]
+async fn file_protocol_is_refused_by_default() {
+    if !git_available() {
+        eprintln!("skipping: git is not installed");
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let bare = scratch.path().join("w.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "--quiet"]);
+    let runs = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let run_dir = make_run(runs.path(), repo(&format!("file://{}", bare.display())));
+
+    let err = run(&run_dir, &offline(cache.path())).await.unwrap_err();
+
+    assert!(matches!(err, Error::Stage { stage: "scout", .. }), "{err}");
+}
+
+#[tokio::test]
+async fn local_copy_inside_the_target_skips_run_folders_and_caps_size() {
+    let target = tempfile::tempdir().unwrap();
+    write(target.path(), "src/main.txt", "hello");
+    write(target.path(), ".can-opener/runs/old/state.json", "{}");
+    let out = target.path().join(".can-opener/runs/new");
+    let cache = tempfile::tempdir().unwrap();
+    let run_dir = make_run(&out, repo(target.path().to_str().unwrap()));
+
+    run(&run_dir, &offline(cache.path())).await.unwrap();
+
+    let source = out.join("study/source");
+    assert!(source.join("src/main.txt").is_file());
+    assert!(!source.join(".can-opener").exists());
+
+    let runs = tempfile::tempdir().unwrap();
+    let capped = ScoutConfig {
+        max_source_bytes: 3,
+        ..offline(cache.path())
+    };
+    let err = run(
+        &make_run(runs.path(), repo(target.path().to_str().unwrap())),
+        &capped,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("limit"), "{err}");
+}
+
+#[test]
+fn invalid_github_owner_or_repo_is_rejected() {
+    use super::github_slug;
+
+    assert_eq!(github_slug("https://github.com/ac%20me/widget"), None);
+    assert_eq!(github_slug("git@github.com:acme/wid?x=1"), None);
+    assert_eq!(github_slug("https://github.com/../widget"), None);
+    assert!(github_slug("https://github.com/a.b-c_d/w.id-get_1").is_some());
+}
+
+#[test]
+fn plain_license_file_is_preferred_among_several() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "COPYING.extra", "Business Source License 1.1\n");
+    write(
+        dir.path(),
+        "LICENSE-APACHE",
+        "Apache License\nVersion 2.0, January 2004\n",
+    );
+    write(dir.path(), "LICENSE", MIT_TEXT);
+    write(dir.path(), "LICENSE-NOTES", "no license words here\n");
+
+    assert_eq!(detect_license(dir.path()).id.as_deref(), Some("MIT"));
+
+    std::fs::remove_file(dir.path().join("LICENSE")).unwrap();
+    assert_eq!(detect_license(dir.path()).id.as_deref(), Some("Apache-2.0"));
 }

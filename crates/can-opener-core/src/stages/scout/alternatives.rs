@@ -38,6 +38,15 @@ const MAX_DATASET_BYTES: usize = 64 * 1024 * 1024;
 /// Largest single dataset entry file read
 const MAX_ENTRY_BYTES: u64 = 1024 * 1024;
 
+/// Most decompressed bytes read from the dataset tarball
+const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Most tarball entries examined
+const MAX_TAR_ENTRIES: usize = 20_000;
+
+/// Largest robots.txt body read
+const MAX_ROBOTS_BYTES: usize = 512 * 1024;
+
 /// Largest page body read
 const MAX_PAGE_BYTES: usize = 512 * 1024;
 
@@ -122,7 +131,9 @@ pub(super) async fn load(
 
 fn read_cache(path: &Path) -> Option<CacheFile> {
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let file: CacheFile = serde_json::from_slice(&bytes).ok()?;
+    // an empty cache can only come from a bad fetch, so it is never trusted
+    (!file.entries.is_empty()).then_some(file)
 }
 
 fn write_cache(path: &Path, file: &CacheFile) -> crate::Result<()> {
@@ -133,7 +144,7 @@ fn write_cache(path: &Path, file: &CacheFile) -> crate::Result<()> {
 }
 
 async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<Entry>, String> {
-    let mut response = client
+    let response = client
         .get(url)
         .send()
         .await
@@ -142,35 +153,68 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<Entry>, String
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
 
+    let body = read_body(response, MAX_DATASET_BYTES)
+        .await?
+        .ok_or_else(|| "dataset too large".to_owned())?;
+
+    let entries = tokio::task::spawn_blocking(move || parse_tarball(&body))
+        .await
+        .map_err(|err| err.to_string())??;
+    if entries.is_empty() {
+        return Err("dataset contained no entries".to_owned());
+    }
+    Ok(entries)
+}
+
+/// Read a response body; `Ok(None)` means it exceeded `max` bytes
+async fn read_body(mut response: reqwest::Response, max: usize) -> Result<Option<Vec<u8>>, String> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|err| err.without_url().to_string())?
     {
-        if body.len() + chunk.len() > MAX_DATASET_BYTES {
-            return Err("dataset too large".to_owned());
+        if body.len() + chunk.len() > max {
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
-
-    parse_tarball(&body)
+    Ok(Some(body))
 }
 
 /// Extract `software/*.yml` entries from a gzipped tarball
+///
+/// Bounded in decompressed size and entry count; entries with absolute or `..` paths, links, and
+/// oversize files are ignored
 pub(super) fn parse_tarball(bytes: &[u8]) -> Result<Vec<Entry>, String> {
-    let decoder = flate2::read::GzDecoder::new(bytes);
+    let decoder = flate2::read::GzDecoder::new(bytes).take(MAX_DECOMPRESSED_BYTES);
     let mut archive = tar::Archive::new(decoder);
     let mut entries = Vec::new();
 
-    for item in archive.entries().map_err(|err| err.to_string())? {
+    for (index, item) in archive
+        .entries()
+        .map_err(|err| err.to_string())?
+        .enumerate()
+    {
+        if index >= MAX_TAR_ENTRIES {
+            return Err("dataset has too many entries".to_owned());
+        }
         let file = item.map_err(|err| err.to_string())?;
-        if !file.header().entry_type().is_file() {
+        if !file.header().entry_type().is_file() || file.size() > MAX_ENTRY_BYTES {
             continue;
         }
         let Ok(path) = file.path() else { continue };
         let components: Vec<_> = path.components().collect();
-        let is_software_yaml = components.len() == 3
+        let escapes = components.iter().any(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+        let is_software_yaml = !escapes
+            && components.len() == 3
             && components[1].as_os_str() == "software"
             && path.extension().is_some_and(|ext| ext == "yml");
         if !is_software_yaml {
@@ -286,9 +330,16 @@ pub(super) fn rank(entries: &[Entry], name: &str, page: Option<&PageInfo>) -> Ve
     scored
 }
 
-/// Whether `/robots.txt` content disallows the whole site for everyone or for Can-Opener
-pub(super) fn robots_disallows_root(robots: &str) -> bool {
-    let mut agents: Vec<String> = Vec::new();
+/// One robots.txt rule: `allow` or disallow of a path pattern
+struct Rule {
+    allow: bool,
+    pattern: String,
+}
+
+/// Rules that apply to Can-Opener: its own group when present, else the `*` groups
+fn robots_rules(robots: &str) -> Vec<Rule> {
+    let robots = robots.strip_prefix('\u{feff}').unwrap_or(robots);
+    let mut groups: Vec<(Vec<String>, Vec<Rule>)> = Vec::new();
     let mut in_rules = false;
 
     for line in robots.lines() {
@@ -301,24 +352,78 @@ pub(super) fn robots_disallows_root(robots: &str) -> bool {
 
         match field.as_str() {
             "user-agent" => {
-                if in_rules {
-                    agents.clear();
+                if in_rules || groups.is_empty() {
+                    groups.push((Vec::new(), Vec::new()));
                     in_rules = false;
                 }
-                agents.push(value.to_ascii_lowercase());
-            }
-            "disallow" => {
-                in_rules = true;
-                let applies = agents.iter().any(|a| a == "*" || a == "can-opener");
-                if applies && value == "/" {
-                    return true;
+                if let Some(group) = groups.last_mut() {
+                    group.0.push(value.to_ascii_lowercase());
                 }
             }
-            _ => in_rules = true,
+            "allow" | "disallow" => {
+                in_rules = true;
+                if let Some(group) = groups.last_mut() {
+                    group.1.push(Rule {
+                        allow: field == "allow",
+                        pattern: value.to_owned(),
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
-    false
+    let own = groups
+        .iter()
+        .any(|(agents, _)| agents.iter().any(|a| a == "can-opener"));
+    let wanted = if own { "can-opener" } else { "*" };
+    groups
+        .into_iter()
+        .filter(|(agents, _)| agents.iter().any(|a| a == wanted))
+        .flat_map(|(_, rules)| rules)
+        .collect()
+}
+
+/// Length of `pattern` when it matches the start of `path`, honoring `*` and a final `$`
+fn rule_match_len(pattern: &str, path: &str) -> Option<usize> {
+    let (body, anchored) = pattern
+        .strip_suffix('$')
+        .map_or((pattern, false), |body| (body, true));
+    let mut expr = String::from("^");
+    for (index, part) in body.split('*').enumerate() {
+        if index > 0 {
+            expr.push_str(".*");
+        }
+        expr.push_str(&regex::escape(part));
+    }
+    if anchored {
+        expr.push('$');
+    }
+    Regex::new(&expr).ok()?.is_match(path).then_some(body.len())
+}
+
+/// Whether robots.txt content lets Can-Opener fetch `path` (with any query)
+///
+/// The longest matching rule wins and `Allow` wins a tie; empty `Disallow` rules are ignored
+pub(super) fn robots_allows(robots: &str, path: &str) -> bool {
+    let mut best: Option<(usize, bool)> = None;
+    for rule in robots_rules(robots) {
+        if rule.pattern.is_empty() {
+            continue;
+        }
+        let Some(len) = rule_match_len(&rule.pattern, path) else {
+            continue;
+        };
+        best = match best {
+            Some((best_len, best_allow))
+                if best_len > len || (best_len == len && best_allow && !rule.allow) =>
+            {
+                Some((best_len, best_allow))
+            }
+            _ => Some((len, rule.allow)),
+        };
+    }
+    best.is_none_or(|(_, allow)| allow)
 }
 
 /// Read `<title>` and `<meta name="description">` out of page HTML
@@ -370,7 +475,8 @@ fn decode(text: &str) -> String {
 
 /// Fetch the target page logged out, honoring robots.txt
 ///
-/// Returns the hints (when fetched) and any warnings
+/// A robots.txt that answers 5xx blocks the fetch, one that answers 4xx or is unreachable allows
+/// it. Returns the hints (when fetched) and any warnings
 pub(super) async fn fetch_page(
     client: &reqwest::Client,
     raw_url: &str,
@@ -382,15 +488,26 @@ pub(super) async fn fetch_page(
         return (None, Vec::new());
     };
 
-    if let Ok(response) = client.get(robots_url).send().await
-        && response.status().is_success()
-        && let Ok(text) = response.text().await
-        && robots_disallows_root(&text)
-    {
-        return (
-            None,
-            vec!["robots.txt disallows fetching the page; matched by name only".to_owned()],
-        );
+    let mut page_path = url.path().to_owned();
+    if let Some(query) = url.query() {
+        page_path.push('?');
+        page_path.push_str(query);
+    }
+
+    let blocked = vec!["robots.txt blocks fetching the page; matched by name only".to_owned()];
+    if let Ok(response) = client.get(robots_url).send().await {
+        let status = response.status();
+        if status.is_server_error() {
+            return (None, blocked);
+        }
+        if status.is_success() {
+            let Ok(Some(body)) = read_body(response, MAX_ROBOTS_BYTES).await else {
+                return (None, blocked);
+            };
+            if !robots_allows(&String::from_utf8_lossy(&body), &page_path) {
+                return (None, blocked);
+            }
+        }
     }
 
     match fetch_html(client, url).await {

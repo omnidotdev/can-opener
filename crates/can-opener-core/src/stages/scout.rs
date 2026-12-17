@@ -1,6 +1,10 @@
 //! Scout stage: fetch the target, detect its license, and look for open alternatives
 //!
 //! Scout is deterministic (no model). It only reports; the CLI decides what to ask the user
+//!
+//! Known limits: a tree with several licenses reports one id (the plain `LICENSE` file, else a
+//! file named for an open license, else the first by name), and detection is keyword based on
+//! the license text, so unusual wording is reported as unknown. Name matching has no stemming
 
 mod alternatives;
 
@@ -20,6 +24,9 @@ const SOURCE_DIR: &str = "source";
 
 /// Largest license file read
 const MAX_LICENSE_BYTES: u64 = 256 * 1024;
+
+/// Default cap on a fetched or copied source tree
+const DEFAULT_MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Largest git stderr kept in an error
 const MAX_STDERR_BYTES: usize = 2048;
@@ -44,6 +51,10 @@ pub struct ScoutConfig {
     pub cache_dir: PathBuf,
     /// Current time, used to age the cache
     pub now: time::OffsetDateTime,
+    /// Let `git clone` read `file://` URLs (off by default; tests opt in)
+    pub allow_file_protocol: bool,
+    /// Largest fetched or copied source tree, in bytes
+    pub max_source_bytes: u64,
 }
 
 impl std::fmt::Debug for ScoutConfig {
@@ -54,6 +65,8 @@ impl std::fmt::Debug for ScoutConfig {
             .field("github_token", &self.github_token.as_ref().map(|_| "<set>"))
             .field("cache_dir", &self.cache_dir)
             .field("now", &self.now)
+            .field("allow_file_protocol", &self.allow_file_protocol)
+            .field("max_source_bytes", &self.max_source_bytes)
             .finish()
     }
 }
@@ -69,6 +82,8 @@ impl Default for ScoutConfig {
                 .filter(|token| !token.is_empty()),
             cache_dir: default_cache_dir(),
             now: time::OffsetDateTime::now_utc(),
+            allow_file_protocol: false,
+            max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
         }
     }
 }
@@ -174,7 +189,7 @@ pub async fn run(run: &Run, config: &ScoutConfig) -> Result<ScoutReport> {
     let license = match target {
         Target::Repo { location } => {
             let source = run.dir(Stage::Study)?.join(SOURCE_DIR);
-            fetch_source(location, &source).await?;
+            fetch_source(location, &source, config).await?;
             detect_license(&source)
         }
         Target::Web { .. } => LicenseInfo::unknown(),
@@ -234,7 +249,7 @@ fn stage_error(reason: impl Into<String>) -> Error {
 }
 
 /// Fetch the repository into `source`, unless a previous run already did
-async fn fetch_source(location: &str, source: &Path) -> Result<()> {
+async fn fetch_source(location: &str, source: &Path, config: &ScoutConfig) -> Result<()> {
     if source.exists() {
         return Ok(());
     }
@@ -245,11 +260,12 @@ async fn fetch_source(location: &str, source: &Path) -> Result<()> {
     }
 
     if is_remote(location) {
-        clone(location, &partial).await?;
+        clone(location, &partial, config).await?;
     } else {
         let from = PathBuf::from(location);
         let to = partial.clone();
-        tokio::task::spawn_blocking(move || copy_local(&from, &to))
+        let cap = config.max_source_bytes;
+        tokio::task::spawn_blocking(move || copy_local(&from, &to, cap))
             .await
             .map_err(|err| stage_error(err.to_string()))??;
     }
@@ -263,20 +279,31 @@ fn is_remote(location: &str) -> bool {
     location.contains("://") || location.starts_with("git@")
 }
 
-async fn clone(url: &str, dest: &Path) -> Result<()> {
+async fn clone(url: &str, dest: &Path, config: &ScoutConfig) -> Result<()> {
+    let file_policy = if config.allow_file_protocol {
+        "protocol.file.allow=always"
+    } else {
+        "protocol.file.allow=never"
+    };
     let child = tokio::process::Command::new("git")
         .args([
             "-c",
             "protocol.ext.allow=never",
+            "-c",
+            file_policy,
+            "-c",
+            "core.hooksPath=/dev/null",
             "clone",
             "--depth",
             "1",
             "--quiet",
+            "--no-recurse-submodules",
             "--",
         ])
         .arg(url)
         .arg(dest)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -289,11 +316,49 @@ async fn clone(url: &str, dest: &Path) -> Result<()> {
         .map_err(|_| stage_error("git clone timed out"))?
         .map_err(|err| stage_error(format!("git clone failed: {err}")))?;
 
-    if output.status.success() {
-        return Ok(());
+    if !output.status.success() {
+        let stderr = redact_credentials(String::from_utf8_lossy(&output.stderr).trim());
+        return Err(stage_error(trim_bytes(&stderr, MAX_STDERR_BYTES)));
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(stage_error(trim_bytes(stderr.trim(), MAX_STDERR_BYTES)))
+
+    let cap = config.max_source_bytes;
+    let size = dir_size(dest);
+    if size > cap {
+        let _ = std::fs::remove_dir_all(dest);
+        return Err(stage_error(format!(
+            "repository is larger than the {cap} byte limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Total size of the files under `dir`, not following symlinks
+fn dir_size(dir: &Path) -> u64 {
+    ignore::WalkBuilder::new(dir)
+        .standard_filters(false)
+        .build()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// Drop credentials from URL-like text: `https://user:pw@host` and `user@host:path`
+fn redact_credentials(text: &str) -> String {
+    let Ok(scheme) = regex::Regex::new(r"://[^/\s@]*@") else {
+        return String::new();
+    };
+    let Ok(scp) = regex::Regex::new(r"[\w.\-]+@([\w.\-]+:)") else {
+        return String::new();
+    };
+    text.lines()
+        .map(|line| {
+            let line = scheme.replace_all(line, "://");
+            scp.replace_all(&line, "$1").into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Cut `text` to at most `max` bytes on a character boundary
@@ -305,21 +370,30 @@ fn trim_bytes(text: &str, max: usize) -> String {
     text[..end].to_owned()
 }
 
-/// Copy a local checkout, honoring `.gitignore` and skipping `.git/` and symlinks
-fn copy_local(from: &Path, to: &Path) -> Result<()> {
+/// Copy a local checkout, honoring `.gitignore` and skipping `.git/`, run folders, the
+/// destination, symlinks, and anything past `cap` bytes in total
+fn copy_local(from: &Path, to: &Path, cap: u64) -> Result<()> {
     std::fs::create_dir_all(to)?;
+    let from = from.canonicalize()?;
+    let to = to.canonicalize()?;
+    let skip = to.clone();
 
-    let walker = ignore::WalkBuilder::new(from)
+    let walker = ignore::WalkBuilder::new(&from)
         .hidden(false)
         .parents(false)
         .git_global(false)
         .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git"
+                && entry.file_name() != ".can-opener"
+                && entry.path() != skip
+        })
         .build();
 
+    let mut total: u64 = 0;
     for entry in walker {
         let entry = entry.map_err(|err| stage_error(err.to_string()))?;
-        let Ok(relative) = entry.path().strip_prefix(from) else {
+        let Ok(relative) = entry.path().strip_prefix(&from) else {
             continue;
         };
         if relative.as_os_str().is_empty() {
@@ -329,6 +403,17 @@ fn copy_local(from: &Path, to: &Path) -> Result<()> {
         match entry.file_type() {
             Some(kind) if kind.is_dir() => std::fs::create_dir_all(&dest)?,
             Some(kind) if kind.is_file() => {
+                total = total.saturating_add(
+                    entry
+                        .metadata()
+                        .map_err(|e| stage_error(e.to_string()))?
+                        .len(),
+                );
+                if total > cap {
+                    return Err(stage_error(format!(
+                        "source is larger than the {cap} byte limit"
+                    )));
+                }
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -352,12 +437,18 @@ fn detect_license(source: &Path) -> LicenseInfo {
         .collect();
     names.sort();
 
-    for name in &names {
-        if let Some(text) = read_capped(&source.join(name))
-            && let Some(id) = license::detect(&text)
-        {
-            return LicenseInfo::found(id.to_owned(), name);
-        }
+    // keep only files whose text really detects, then prefer the plain `LICENSE`/`COPYING` name,
+    // then names that spell out an open license, then alphabetical order
+    let mut found: Vec<(&String, &'static str)> = names
+        .iter()
+        .filter_map(|name| {
+            let text = read_capped(&source.join(name))?;
+            license::detect(&text).map(|id| (name, id))
+        })
+        .collect();
+    found.sort_by_key(|(name, _)| license_name_rank(name));
+    if let Some((name, id)) = found.first() {
+        return LicenseInfo::found((*id).to_owned(), name);
     }
 
     let manifests: [(&str, Extract); 4] = [
@@ -375,6 +466,34 @@ fn detect_license(source: &Path) -> LicenseInfo {
     }
 
     LicenseInfo::unknown()
+}
+
+/// Lower ranks are preferred when several license files detect
+fn license_name_rank(name: &str) -> u8 {
+    const OPEN_WORDS: [&str; 8] = [
+        "mit",
+        "apache",
+        "bsd",
+        "gpl",
+        "mpl",
+        "isc",
+        "unlicense",
+        "zlib",
+    ];
+    let lower = name.to_ascii_lowercase();
+    let plain = ["license", "licence", "copying"].iter().any(|stem| {
+        lower == *stem
+            || [".md", ".txt", ".rst"]
+                .iter()
+                .any(|ext| lower == format!("{stem}{ext}"))
+    });
+    if plain {
+        0
+    } else if OPEN_WORDS.iter().any(|word| lower.contains(word)) {
+        1
+    } else {
+        2
+    }
 }
 
 fn read_capped(path: &Path) -> Option<String> {
@@ -451,6 +570,16 @@ fn github_slug(location: &str) -> Option<(String, String)> {
     let owner = parts.next().filter(|part| !part.is_empty())?;
     let repo = parts.next().filter(|part| !part.is_empty())?;
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let valid = |part: &str| {
+        part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid(owner) || !valid(repo) {
+        return None;
+    }
     Some((owner.to_owned(), repo.to_owned()))
 }
 

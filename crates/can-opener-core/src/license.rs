@@ -254,8 +254,7 @@ fn normalize_id(id: &str) -> String {
 const SOURCE_AVAILABLE: [&str; 5] = ["busl-", "fsl-", "sspl-", "elastic-", "polyform-"];
 
 fn classify_id(id: &str) -> LicenseKind {
-    let id = split_on(id, " WITH ")[0];
-    let normalized = normalize_id(id.trim_matches(['(', ')', ' ']));
+    let normalized = normalize_id(id);
     if OSI_APPROVED.contains(&normalized.as_str()) {
         return LicenseKind::OpenSource;
     }
@@ -268,46 +267,117 @@ fn classify_id(id: &str) -> LicenseKind {
     LicenseKind::ProprietaryOrUnknown
 }
 
-/// Classify an SPDX id or expression
-///
-/// `A OR B` is open source when either side is (the user may choose it), `A AND B` only when
-/// both are. Source-available wins over unknown when no side is open source
-#[must_use]
-pub fn classify(expression: &str) -> LicenseKind {
-    let kinds: Vec<LicenseKind> = split_on(expression, " OR ")
-        .into_iter()
-        .map(|alt| {
-            let parts: Vec<LicenseKind> = split_on(alt, " AND ")
-                .into_iter()
-                .map(classify_id)
-                .collect();
-            parts
-                .iter()
-                .copied()
-                .find(|kind| *kind != LicenseKind::OpenSource)
-                .unwrap_or(LicenseKind::OpenSource)
-        })
-        .collect();
-    if kinds.contains(&LicenseKind::OpenSource) {
-        LicenseKind::OpenSource
-    } else if kinds.contains(&LicenseKind::SourceAvailable) {
-        LicenseKind::SourceAvailable
-    } else {
-        LicenseKind::ProprietaryOrUnknown
+/// Rank for combining kinds: higher is more permissive
+const fn rank(kind: LicenseKind) -> u8 {
+    match kind {
+        LicenseKind::OpenSource => 2,
+        LicenseKind::SourceAvailable => 1,
+        LicenseKind::ProprietaryOrUnknown => 0,
     }
 }
 
-/// Split on a case-insensitive separator such as ` OR `
-fn split_on<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
-    let upper = text.to_ascii_uppercase();
-    let mut parts = Vec::new();
-    let mut start = 0;
-    while let Some(found) = upper[start..].find(separator) {
-        parts.push(&text[start..start + found]);
-        start += found + separator.len();
+/// Recursive-descent parser for SPDX expressions: `OR` binds loosest, then `AND`, then `WITH`
+struct Expr<'a> {
+    tokens: Vec<&'a str>,
+    pos: usize,
+}
+
+impl<'a> Expr<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut tokens = Vec::new();
+        for word in text.split_whitespace() {
+            let mut start = 0;
+            for (index, ch) in word.char_indices() {
+                if ch == '(' || ch == ')' {
+                    if start < index {
+                        tokens.push(&word[start..index]);
+                    }
+                    tokens.push(&word[index..=index]);
+                    start = index + 1;
+                }
+            }
+            if start < word.len() {
+                tokens.push(&word[start..]);
+            }
+        }
+        Self { tokens, pos: 0 }
     }
-    parts.push(&text[start..]);
-    parts
+
+    fn peek(&self) -> Option<&'a str> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn peek_is(&self, keyword: &str) -> bool {
+        self.peek().is_some_and(|t| t.eq_ignore_ascii_case(keyword))
+    }
+
+    /// Most permissive alternative wins
+    fn or(&mut self) -> Option<LicenseKind> {
+        let mut best = self.and()?;
+        while self.peek_is("OR") {
+            self.pos += 1;
+            let next = self.and()?;
+            if rank(next) > rank(best) {
+                best = next;
+            }
+        }
+        Some(best)
+    }
+
+    /// Every part must hold, so the least permissive part wins
+    fn and(&mut self) -> Option<LicenseKind> {
+        let mut worst = self.atom()?;
+        while self.peek_is("AND") {
+            self.pos += 1;
+            let next = self.atom()?;
+            if rank(next) < rank(worst) {
+                worst = next;
+            }
+        }
+        Some(worst)
+    }
+
+    fn atom(&mut self) -> Option<LicenseKind> {
+        let token = self.peek()?;
+        self.pos += 1;
+        if token == "(" {
+            let inner = self.or()?;
+            if self.peek() != Some(")") {
+                return None;
+            }
+            self.pos += 1;
+            return Some(inner);
+        }
+        if token == ")"
+            || ["AND", "OR", "WITH"]
+                .iter()
+                .any(|k| token.eq_ignore_ascii_case(k))
+        {
+            return None;
+        }
+        if self.peek_is("WITH") {
+            self.pos += 1;
+            // the exception id does not change the kind
+            self.peek().filter(|t| *t != "(" && *t != ")")?;
+            self.pos += 1;
+        }
+        Some(classify_id(token))
+    }
+}
+
+/// Classify an SPDX id or expression
+///
+/// Parsing is whitespace-insensitive and understands parentheses, `WITH` exceptions, and `AND`
+/// binding tighter than `OR`. `A OR B` is as permissive as its best side (the user may choose it);
+/// `A AND B` as its worst. Anything that does not parse, such as `SEE LICENSE IN LICENSE.txt`, is
+/// unknown
+#[must_use]
+pub fn classify(expression: &str) -> LicenseKind {
+    let mut parser = Expr::new(expression);
+    match parser.or() {
+        Some(kind) if parser.pos == parser.tokens.len() => kind,
+        _ => LicenseKind::ProprietaryOrUnknown,
+    }
 }
 
 /// Whether a root-level file name looks like a license file
@@ -474,6 +544,47 @@ mod tests {
         }
         for id in ["CC0-1.0", "SEE LICENSE IN LICENSE.txt", "UNLICENSED", ""] {
             assert_eq!(classify(id), LicenseKind::ProprietaryOrUnknown, "{id}");
+        }
+    }
+
+    #[test]
+    fn and_binds_tighter_than_or() {
+        // MIT OR (BUSL AND MIT): the MIT alternative is open source
+        assert_eq!(classify("MIT OR BUSL-1.1 AND MIT"), LicenseKind::OpenSource);
+        // (BUSL OR MIT) AND BUSL: the right side limits it
+        assert_eq!(
+            classify("(BUSL-1.1 OR MIT) AND BUSL-1.1"),
+            LicenseKind::SourceAvailable
+        );
+        assert_eq!(
+            classify("BUSL-1.1 OR UNLICENSED AND MIT"),
+            LicenseKind::SourceAvailable
+        );
+    }
+
+    #[test]
+    fn expression_parsing_ignores_spacing_and_case() {
+        assert_eq!(classify("  mit   or\tapache-2.0 "), LicenseKind::OpenSource);
+        assert_eq!(classify("(MIT)"), LicenseKind::OpenSource);
+        assert_eq!(classify("((MIT)OR(BUSL-1.1))"), LicenseKind::OpenSource);
+        assert_eq!(
+            classify("GPL-2.0-or-later WITH Classpath-exception-2.0"),
+            LicenseKind::OpenSource
+        );
+    }
+
+    #[test]
+    fn malformed_expressions_are_unknown() {
+        for text in [
+            "MIT OR",
+            "(MIT",
+            "MIT)",
+            "MIT AND AND MIT",
+            "MIT WITH",
+            "MIT Apache-2.0",
+            "()",
+        ] {
+            assert_eq!(classify(text), LicenseKind::ProprietaryOrUnknown, "{text}");
         }
     }
 
