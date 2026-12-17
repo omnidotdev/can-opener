@@ -39,6 +39,12 @@ const MAX_GREP_FILE: u64 = 4 * 1024 * 1024;
 /// Most bytes `read_file` scans through one file
 const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Most files `grep` reads in one call
+const MAX_GREP_FILES: usize = 20_000;
+
+/// Most bytes `grep` reads in one call
+const MAX_GREP_TOTAL: u64 = 64 * 1024 * 1024;
+
 /// Compiled regex size limit
 const REGEX_LIMIT: usize = 1024 * 1024;
 
@@ -52,25 +58,44 @@ pub fn repo_tools(source: PathBuf, raw_spec: PathBuf) -> Vec<Box<dyn Tool>> {
         Box::new(ReadFile {
             root: source.clone(),
         }),
-        Box::new(Grep { root: source }),
-        Box::new(WriteSpecSection { dir: raw_spec }),
+        Box::new(Grep {
+            root: source,
+            max_files: MAX_GREP_FILES,
+            max_total: MAX_GREP_TOTAL,
+        }),
+        Box::new(WriteSpecSection::new(raw_spec)),
     ]
 }
 
 /// The tool that writes raw spec sections into `raw_spec`
 #[must_use]
 pub(super) fn spec_writer(raw_spec: PathBuf) -> Box<dyn Tool> {
-    Box::new(WriteSpecSection { dir: raw_spec })
+    Box::new(WriteSpecSection::new(raw_spec))
 }
 
-/// Resolve `relative` under `root`, refusing absolute paths, `..`, and symlinks
+/// Resolve `relative` under `root`, refusing absolute paths, `..`, `.git`, and symlinks
 fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let mut path = root.to_path_buf();
+
+    // The root itself must be a real directory, or every check below would be moot
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("the source root is a symlink, which is refused".to_owned());
+        }
+        Ok(_) => {}
+        Err(err) => return Err(format!("cannot access the source root: {err}")),
+    }
 
     for component in Path::new(relative).components() {
         match component {
             Component::CurDir => {}
             Component::Normal(part) => {
+                if part.eq_ignore_ascii_case(".git") {
+                    return Err(format!(
+                        "`{relative}` is inside the version control folder, which is not available"
+                    ));
+                }
+
                 path.push(part);
 
                 match std::fs::symlink_metadata(&path) {
@@ -114,6 +139,17 @@ fn clip(text: &str, max: usize) -> String {
         Some((end, _)) => text[..end].to_owned(),
         None => text.to_owned(),
     }
+}
+
+/// Cut `text` to at most `max` bytes, on a character boundary
+fn clip_bytes(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    &text[..end]
 }
 
 pub(super) fn schema(properties: &Value, required: &[&str]) -> Value {
@@ -244,7 +280,14 @@ impl ReadFile {
 
             line_number += 1;
 
-            let text = std::str::from_utf8(&buf).map_err(|_| BINARY.to_owned())?;
+            let text = match std::str::from_utf8(&buf) {
+                Ok(text) => text,
+                // A character cut by the scan limit at the very end of the data is not binary
+                Err(err) if err.error_len().is_none() && !buf.ends_with(b"\n") => {
+                    std::str::from_utf8(&buf[..err.valid_up_to()]).unwrap_or_default()
+                }
+                Err(_) => return Err(BINARY.to_owned()),
+            };
 
             if line_number < offset {
                 continue;
@@ -268,7 +311,7 @@ impl ReadFile {
                     let _ = writeln!(
                         out,
                         "{line_number:>6}\t{}",
-                        clip(text.trim_end(), MAX_BYTES / 2)
+                        clip_bytes(text.trim_end(), MAX_BYTES / 2)
                     );
                     out.push_str("[line cut at the size limit]\n");
                 }
@@ -336,6 +379,8 @@ impl Tool for ReadFile {
 
 struct Grep {
     root: PathBuf,
+    max_files: usize,
+    max_total: u64,
 }
 
 impl Grep {
@@ -372,6 +417,9 @@ impl Grep {
 
         let mut hits: Vec<String> = Vec::new();
         let mut more = false;
+        let mut scanned = 0_usize;
+        let mut total = 0_u64;
+        let mut exhausted = false;
 
         'files: for entry in walker.build().flatten() {
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -382,17 +430,23 @@ impl Grep {
                 continue;
             }
 
+            if scanned >= self.max_files || total >= self.max_total {
+                exhausted = true;
+                break;
+            }
+
             let Ok(bytes) = std::fs::read(entry.path()) else {
                 continue;
             };
+
+            scanned += 1;
+            total += bytes.len() as u64;
 
             if bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0) {
                 continue;
             }
 
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
+            let text = String::from_utf8_lossy(&bytes);
             let shown = display(&self.root, entry.path());
 
             for (index, line) in text.lines().enumerate() {
@@ -412,13 +466,25 @@ impl Grep {
             }
         }
 
+        let note = format!(
+            "[search budget used up after {scanned} files; results are partial, narrow the path or glob]\n"
+        );
+
         if hits.is_empty() {
-            return Ok("[no matches]\n".to_owned());
+            return Ok(if exhausted {
+                format!("[no matches]\n{note}")
+            } else {
+                "[no matches]\n".to_owned()
+            });
         }
 
         let mut out = hits.join("\n");
 
         out.push('\n');
+
+        if exhausted {
+            out.push_str(&note);
+        }
 
         if more {
             let _ = writeln!(
@@ -438,8 +504,10 @@ impl Tool for Grep {
             name: "grep".to_owned(),
             description: format!(
                 "Search text files under a path with a regular expression. Returns at most \
-                 {MAX_HITS} hits as path:line: text. Files ignored by the repository's ignore \
-                 rules, binary files, and very large files are skipped"
+                 {MAX_HITS} hits as path:line: text. Files matched by the repository's ignore \
+                 files (such as .gitignore), binary files, and very large files are skipped; \
+                 a search stops after {MAX_GREP_FILES} files or {} MB read and says so",
+                MAX_GREP_TOTAL / (1024 * 1024)
             ),
             schema: schema(
                 &json!({
@@ -461,6 +529,8 @@ impl Tool for Grep {
         let pattern = pattern.to_owned();
         let this = Self {
             root: self.root.clone(),
+            max_files: self.max_files,
+            max_total: self.max_total,
         };
 
         match tokio::task::spawn_blocking(move || this.search(&pattern, &path, glob.as_deref()))
@@ -475,6 +545,17 @@ impl Tool for Grep {
 
 struct WriteSpecSection {
     dir: PathBuf,
+    // Serializes append, which reads then rewrites the section
+    lock: std::sync::Mutex<()>,
+}
+
+impl WriteSpecSection {
+    const fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            lock: std::sync::Mutex::new(()),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -483,17 +564,21 @@ impl Tool for WriteSpecSection {
         ToolSpec {
             name: "write_spec_section".to_owned(),
             description: format!(
-                "Write one section of the raw spec, replacing any earlier version of it. The \
-                 section is one of the file names in the outline; content is Markdown of at most \
-                 {} KB",
+                "Write one section of the raw spec. The section is one of the file names in the \
+                 outline. With mode replace, the content becomes the whole section; with mode \
+                 append, the content is added after what the section already holds, with a blank \
+                 line between. One call carries at most {} KB, and a section holds at most {} KB \
+                 in total, so write a long section in chunks: replace first, then append",
+                MAX_BYTES / 1024,
                 MAX_BYTES / 1024
             ),
             schema: schema(
                 &json!({
                     "section": { "type": "string", "enum": SECTIONS, "description": "Section file name" },
-                    "content": { "type": "string", "description": "Markdown content of the whole section" },
+                    "mode": { "type": "string", "enum": ["replace", "append"], "description": "replace the whole section, or append to it" },
+                    "content": { "type": "string", "description": "Markdown content to write or append" },
                 }),
-                &["section", "content"],
+                &["section", "mode", "content"],
             ),
         }
     }
@@ -503,6 +588,13 @@ impl Tool for WriteSpecSection {
         else {
             return ToolOutput::Error("section and content are required".to_owned());
         };
+        let append = match input["mode"].as_str() {
+            Some("replace") => false,
+            Some("append") => true,
+            _ => {
+                return ToolOutput::Error("mode is required: use replace or append".to_owned());
+            }
+        };
 
         if !SECTIONS.contains(&section) {
             return ToolOutput::Error(format!(
@@ -510,21 +602,49 @@ impl Tool for WriteSpecSection {
             ));
         }
 
-        if content.len() > MAX_BYTES {
-            return ToolOutput::Error(format!(
-                "content is {} bytes; the limit is {MAX_BYTES}. Split the detail across sections or shorten it",
-                content.len()
-            ));
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = self.dir.join(section);
+        let existing = if append {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => return ToolOutput::Error(format!("could not read the section: {err}")),
+            }
+        } else {
+            String::new()
+        };
+        let combined = if existing.trim().is_empty() {
+            content.to_owned()
+        } else {
+            format!("{}\n\n{content}", existing.trim_end())
+        };
+
+        if combined.len() > MAX_BYTES {
+            return ToolOutput::Error(if append {
+                format!(
+                    "the section holds {} bytes and this adds {}; the section limit is {MAX_BYTES}. Shorten the detail or move some of it to another section",
+                    existing.len(),
+                    content.len()
+                )
+            } else {
+                format!(
+                    "content is {} bytes; the limit is {MAX_BYTES}. Write the first part with mode replace and the rest with mode append",
+                    content.len()
+                )
+            });
         }
 
         if let Err(err) = std::fs::create_dir_all(&self.dir)
             .map_err(crate::Error::from)
-            .and_then(|()| write_bytes_atomic(&self.dir.join(section), content.as_bytes()))
+            .and_then(|()| write_bytes_atomic(&path, combined.as_bytes()))
         {
             return ToolOutput::Error(format!("could not write the section: {err}"));
         }
 
-        ToolOutput::Text(format!("wrote {section} ({} bytes)", content.len()))
+        ToolOutput::Text(format!("wrote {section} ({} bytes)", combined.len()))
     }
 }
 
@@ -532,7 +652,7 @@ impl Tool for WriteSpecSection {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{MAX_BYTES, MAX_ENTRIES, MAX_HITS, Tool, ToolOutput, repo_tools};
+    use super::{Grep, MAX_BYTES, MAX_ENTRIES, MAX_HITS, Tool, ToolOutput, repo_tools};
     use crate::agent::Agent;
     use crate::model::mock::ScriptedProvider;
 
@@ -833,7 +953,7 @@ mod tests {
             call(
                 &fx,
                 "write_spec_section",
-                json!({ "section": "00-overview.md", "content": "first" }),
+                json!({ "section": "00-overview.md", "mode": "replace", "content": "first" }),
             )
             .await,
         );
@@ -841,7 +961,7 @@ mod tests {
             call(
                 &fx,
                 "write_spec_section",
-                json!({ "section": "00-overview.md", "content": "second" }),
+                json!({ "section": "00-overview.md", "mode": "replace", "content": "second" }),
             )
             .await,
         );
@@ -855,7 +975,7 @@ mod tests {
             call(
                 &fx,
                 "write_spec_section",
-                json!({ "section": "../evil.md", "content": "x" }),
+                json!({ "section": "../evil.md", "mode": "replace", "content": "x" }),
             )
             .await,
         );
@@ -868,12 +988,183 @@ mod tests {
             call(
                 &fx,
                 "write_spec_section",
-                json!({ "section": "60-ui.md", "content": big }),
+                json!({ "section": "60-ui.md", "mode": "replace", "content": big }),
             )
             .await,
         );
 
         assert!(message.contains("limit"));
         assert!(!fx.raw.join("60-ui.md").exists());
+    }
+    #[tokio::test]
+    async fn git_folder_is_unreachable() {
+        let fx = fixture();
+
+        std::fs::create_dir_all(fx.source.join(".git")).unwrap();
+        std::fs::write(fx.source.join(".git/config"), "url = secret\n").unwrap();
+
+        for (tool, input) in [
+            ("read_file", json!({ "path": ".git/config" })),
+            ("read_file", json!({ "path": "src/.GIT/config" })),
+            ("grep", json!({ "pattern": "secret", "path": ".git" })),
+            ("list_dir", json!({ "path": ".git" })),
+        ] {
+            let message = error(call(&fx, tool, input).await);
+
+            assert!(message.contains("version control"), "{tool}: {message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_source_root_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("a.txt"), "x\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let tools = repo_tools(link, dir.path().join("raw"));
+        let list = tools.iter().find(|t| t.spec().name == "list_dir").unwrap();
+
+        assert!(error(list.call(json!({ "path": "." })).await).contains("source root"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_skips_a_symlinked_file_inside_the_tree() {
+        let fx = fixture();
+
+        std::os::unix::fs::symlink(fx.source.join("top.md"), fx.source.join("inside.md")).unwrap();
+
+        let found = text(call(&fx, "grep", json!({ "pattern": "widget" })).await);
+
+        assert_eq!(found, "top.md:1: hello widget\n");
+    }
+
+    #[tokio::test]
+    async fn grep_decodes_non_utf8_lossily() {
+        let fx = fixture();
+
+        std::fs::write(fx.source.join("latin.txt"), b"caf\xe9 needle\n").unwrap();
+
+        let found = text(call(&fx, "grep", json!({ "pattern": "needle" })).await);
+
+        assert!(found.starts_with("latin.txt:1: caf"), "{found}");
+    }
+
+    #[tokio::test]
+    async fn grep_stops_at_its_budget_and_says_so() {
+        let fx = fixture();
+
+        for index in 0..5 {
+            std::fs::write(fx.source.join(format!("f{index}.txt")), "needle\n").unwrap();
+        }
+
+        let tool = Grep {
+            root: fx.source.clone(),
+            max_files: 2,
+            max_total: u64::MAX,
+        };
+        let found = text(tool.call(json!({ "pattern": "needle" })).await);
+
+        assert_eq!(found.matches("needle").count(), 2, "{found}");
+        assert!(found.contains("budget used up after 2 files"));
+
+        let none = Grep {
+            root: fx.source.clone(),
+            max_files: 1,
+            max_total: u64::MAX,
+        };
+
+        assert!(text(none.call(json!({ "pattern": "zzz" })).await).contains("budget used up"));
+    }
+
+    #[tokio::test]
+    async fn read_file_clips_a_huge_line_on_a_char_boundary() {
+        let fx = fixture();
+        let line = "\u{e9}".repeat(MAX_BYTES);
+
+        std::fs::write(fx.source.join("wide.txt"), format!("{line}\n")).unwrap();
+
+        let out = text(call(&fx, "read_file", json!({ "path": "wide.txt" })).await);
+
+        assert!(out.contains("line cut at the size limit"));
+        assert!(out.len() <= MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn write_spec_section_appends_with_a_blank_line_and_caps_the_total() {
+        let fx = fixture();
+        let write = |mode: &'static str, content: String| json!({ "section": "10-features.md", "mode": mode, "content": content });
+
+        text(
+            call(
+                &fx,
+                "write_spec_section",
+                write("append", "one\n".to_owned()),
+            )
+            .await,
+        );
+        text(
+            call(
+                &fx,
+                "write_spec_section",
+                write("append", "two\n".to_owned()),
+            )
+            .await,
+        );
+
+        let path = fx.raw.join("10-features.md");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n\ntwo\n");
+
+        let big = "x".repeat(MAX_BYTES - 5);
+        let message = error(call(&fx, "write_spec_section", write("append", big)).await);
+
+        assert!(message.contains("section limit"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n\ntwo\n");
+
+        text(
+            call(
+                &fx,
+                "write_spec_section",
+                write("replace", "fresh".to_owned()),
+            )
+            .await,
+        );
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
+
+        let missing = error(
+            call(
+                &fx,
+                "write_spec_section",
+                json!({ "section": "10-features.md", "content": "x" }),
+            )
+            .await,
+        );
+
+        assert!(missing.contains("mode is required"));
+
+        let spec = fx
+            .tools
+            .iter()
+            .find(|t| t.spec().name == "write_spec_section")
+            .unwrap()
+            .spec();
+
+        assert_eq!(
+            spec.schema["properties"]["mode"]["enum"],
+            json!(["replace", "append"])
+        );
+        assert!(
+            spec.schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("mode"))
+        );
     }
 }

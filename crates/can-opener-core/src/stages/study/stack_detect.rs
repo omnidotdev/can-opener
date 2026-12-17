@@ -58,7 +58,7 @@ pub struct StackFact {
     pub value: String,
     /// How sure the detection is, from 0 to 1
     pub confidence: f32,
-    /// Manifest the fact came from, relative to the source root
+    /// File name of the manifest the fact came from, without directories
     pub evidence: String,
 }
 
@@ -216,14 +216,8 @@ pub fn detect(root: &Path) -> Result<Vec<StackFact>> {
         }
 
         let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .unwrap_or_else(|_| entry.path())
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        read_manifest(entry.path(), &name, &rel, &mut collector);
+        // Evidence is the bare manifest name: directories can carry the product name
+        read_manifest(entry.path(), &name, &name, &mut collector);
     }
 
     Ok(finish(collector.facts))
@@ -670,7 +664,7 @@ mod tests {
 
         assert_eq!(
             has(&facts, "database", "PostgreSQL").unwrap().evidence,
-            "deploy/docker-compose.yml"
+            "docker-compose.yml"
         );
         assert!(has(&facts, "database", "Redis").is_some());
         assert!(has(&facts, "deploy", "Docker Compose").is_some());

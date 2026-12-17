@@ -26,6 +26,9 @@ const RAW_SPEC_DIR: &str = "raw-spec";
 /// Most sections that may stay empty before the stage fails
 const MAX_MISSING: usize = 3;
 
+/// Share of features, in percent, that may lack acceptance criteria before the stage fails
+const MAX_NO_ACCEPTANCE_PERCENT: usize = 20;
+
 const STACK_SECTION: &str = "05-stack.md";
 
 const SYSTEM_PROMPT: &str = include_str!("prompts/study_repo.md");
@@ -44,6 +47,8 @@ pub struct StudyOutcome {
     pub features: usize,
     /// Sections left empty
     pub missing: Vec<String>,
+    /// Non-fatal problems found in the raw spec, such as features without acceptance criteria
+    pub warnings: Vec<String>,
     /// Model usage summed over the stage
     pub usage: Usage,
 }
@@ -139,11 +144,43 @@ fn finish(
         )));
     }
 
+    let duplicates = spec.duplicate_feature_ids();
+
+    if !duplicates.is_empty() {
+        return Err(stage_error(format!(
+            "duplicate feature ids: {}",
+            duplicates.join(", ")
+        )));
+    }
+
+    let lacking: Vec<String> = spec
+        .features()
+        .into_iter()
+        .filter(|feature| feature.body.is_empty() || !feature.has_acceptance)
+        .map(|feature| feature.id)
+        .collect();
+    let mut warnings = Vec::new();
+
+    if !lacking.is_empty() {
+        let message = format!(
+            "{} of {features} features have no acceptance criteria: {}",
+            lacking.len(),
+            lacking.join(", ")
+        );
+
+        if lacking.len() * 100 > features * MAX_NO_ACCEPTANCE_PERCENT {
+            return Err(stage_error(message));
+        }
+
+        warnings.push(message);
+    }
+
     run.mark_done(Stage::Study)?;
 
     Ok(StudyOutcome {
         features,
         missing,
+        warnings,
         usage,
     })
 }
@@ -239,9 +276,17 @@ fn keep_stack_table(spec: &mut Spec, table: &str) {
 
     if section.trim().is_empty() {
         table.clone_into(section);
-    } else if !section.contains(table.trim()) {
+    } else if !section.contains(table.trim()) && !has_table(section, table) {
         *section = format!("{table}\n{section}");
     }
+}
+
+/// Whether `section` already carries the detected table, even if the agent reformatted it
+fn has_table(section: &str, table: &str) -> bool {
+    table
+        .lines()
+        .find(|line| line.starts_with("| Component"))
+        .is_some_and(|header| section.contains(header))
 }
 
 fn stage_error(reason: impl Into<String>) -> Error {
@@ -253,6 +298,7 @@ fn stage_error(reason: impl Into<String>) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::path::Path;
 
     use std::sync::Arc;
@@ -313,7 +359,7 @@ mod tests {
         (
             id.to_owned(),
             "write_spec_section".to_owned(),
-            json!({ "section": section, "content": content }),
+            json!({ "section": section, "mode": "replace", "content": content }),
         )
     }
 
@@ -413,7 +459,7 @@ mod tests {
             Reply::tool_use(
                 "n",
                 "write_spec_section",
-                json!({ "section": "05-stack.md", "content": "Notes: a single process.\n" }),
+                json!({ "section": "05-stack.md", "mode": "replace", "content": "Notes: a single process.\n" }),
             ),
         );
 
@@ -456,7 +502,7 @@ mod tests {
             Reply::tool_use(
                 "f",
                 "write_spec_section",
-                json!({ "section": "10-features.md", "content": "## F1: One\nAcceptance: ok\n" }),
+                json!({ "section": "10-features.md", "mode": "replace", "content": "## F1: One\nAcceptance: ok\n" }),
             ),
             Reply::text("done"),
         ]);
@@ -629,5 +675,120 @@ mod tests {
         ));
         assert_eq!(session.closed(), 1);
         assert!(!run.state.completed.contains(&Stage::Study));
+    }
+    #[tokio::test]
+    async fn a_few_features_without_acceptance_only_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = make_run(dir.path());
+
+        with_source(dir.path());
+
+        let mut features = String::new();
+
+        for index in 1..=10 {
+            let _ = write!(features, "## F{index}: Item\nAcceptance: ok\n\n");
+        }
+
+        features.push_str("## F11: Bare\ntext only\n");
+
+        let provider = ScriptedProvider::new(full_script(&features));
+        let outcome = run_repo(&mut run, &provider).await.unwrap();
+
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(outcome.warnings[0].contains("F11"));
+    }
+
+    #[tokio::test]
+    async fn too_many_features_without_acceptance_fail_naming_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = make_run(dir.path());
+
+        with_source(dir.path());
+
+        let provider = ScriptedProvider::new(full_script(
+            "## F1: A\nAcceptance: ok\n## F2: B\nno criteria\n## F3: C\n",
+        ));
+        let err = run_repo(&mut run, &provider).await.unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::Stage { stage: "study", ref reason }
+                if reason.contains("F2, F3") && reason.contains("acceptance")
+        ));
+        assert!(!run.state.completed.contains(&Stage::Study));
+    }
+
+    #[tokio::test]
+    async fn duplicate_feature_ids_fail_naming_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = make_run(dir.path());
+
+        with_source(dir.path());
+
+        let provider = ScriptedProvider::new(full_script(
+            "## F1: A\nAcceptance: ok\n## F2: B\nAcceptance: ok\n## F2: Again\nAcceptance: ok\n",
+        ));
+        let err = run_repo(&mut run, &provider).await.unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::Stage { stage: "study", ref reason }
+                if reason.contains("duplicate") && reason.contains("F2")
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_section_name_is_reported_to_the_agent_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = make_run(dir.path());
+
+        with_source(dir.path());
+
+        let mut script = full_script("## F1: Serve pages\nAcceptance: ok\n");
+
+        script.insert(
+            1,
+            Reply::tool_use(
+                "bad",
+                "write_spec_section",
+                json!({ "section": "../evil.md", "mode": "replace", "content": "x" }),
+            ),
+        );
+
+        let provider = ScriptedProvider::new(script);
+
+        run_repo(&mut run, &provider).await.unwrap();
+
+        assert!(!dir.path().join("study/evil.md").exists());
+        assert!(!dir.path().join("study/raw-spec/evil.md").exists());
+
+        let turns = provider.turns();
+        let seen: String = turns
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+
+        // The schema enum or the tool itself rejects it; either way the model sees an error
+        assert!(seen.contains("\"is_error\":true"), "{seen}");
+    }
+
+    #[test]
+    fn a_reformatted_stack_table_is_not_duplicated() {
+        let table = "# Stack of the original\n\nDetected.\n\n| Component | Value | Confidence | Evidence |\n| --- | --- | --- | --- |\n| a | b | 0.90 | c |\n";
+        let mut spec = Spec::default();
+
+        spec.sections.insert(
+            "05-stack.md".to_owned(),
+            "| Component | Value | Confidence | Evidence |\n| a | b |\n".to_owned(),
+        );
+        super::keep_stack_table(&mut spec, table);
+
+        assert_eq!(
+            spec.sections["05-stack.md"].matches("| Component").count(),
+            1
+        );
     }
 }

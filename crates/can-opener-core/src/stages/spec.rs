@@ -1,7 +1,8 @@
 //! The spec format shared by Study (raw spec), Filter (clean spec), and Build and Verify
 //!
 //! A spec is a folder of Markdown files with a fixed outline. Feature headings look like
-//! `## F<n>: <title>`; `###` headings and `-`, en dash, or em dash separators are accepted too.
+//! `## F<n>: <title>`; `###` headings, `-`, en dash, or em dash separators, up to three spaces of
+//! indent, and a bold id or title are accepted too.
 //! Feature ids are unique: when an id repeats, the first occurrence wins and later ones are
 //! dropped, body included
 
@@ -31,12 +32,14 @@ pub const SECTIONS: [&str; 9] = [
 const FEATURES: &str = "10-features.md";
 
 static FEATURE_HEADING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(#{2,3})\s+F(\d+)\b\s*(?:[:\-\x{2013}\x{2014}]\s*)?(.*)$")
-        .expect("feature heading pattern is valid")
+    Regex::new(
+        r"^ {0,3}(#{2,3})\s+(\*\*|__)?F(\d+)\b(?:\*\*|__)?\s*(?:[:\-\x{2013}\x{2014}]\s*)?(.*)$",
+    )
+    .expect("feature heading pattern is valid")
 });
 
 static ANY_HEADING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(#{1,6})\s").expect("heading pattern is valid"));
+    LazyLock::new(|| Regex::new(r"^ {0,3}(#{1,6})\s").expect("heading pattern is valid"));
 
 /// One numbered feature of a spec
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +50,74 @@ pub struct Feature {
     pub title: String,
     /// Everything under the heading, trimmed
     pub body: String,
+    /// Whether the body has an `Acceptance` line (any case, optionally bold or in a list)
+    pub has_acceptance: bool,
+}
+
+/// An open code fence: its character and the length of its opening run
+#[derive(Clone, Copy)]
+struct Fence {
+    marker: char,
+    length: usize,
+}
+
+/// The fence a line opens or closes, with whether the rest of the line is blank
+fn fence_of(line: &str) -> Option<(Fence, bool)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+
+    if indent > 3 {
+        return None;
+    }
+
+    let rest = &line[indent..];
+    let marker = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let length = rest.chars().take_while(|c| *c == marker).count();
+
+    if length < 3 {
+        return None;
+    }
+
+    let tail = &rest[length..];
+
+    Some((Fence { marker, length }, tail.trim().is_empty()))
+}
+
+/// Drop a closing run of `#` only when whitespace precedes it, so `C#` keeps its `#`
+fn strip_closing_hashes(title: &str) -> &str {
+    let title = title.trim_end();
+    let without = title.trim_end_matches('#');
+
+    if without.len() == title.len() {
+        return title;
+    }
+
+    if without.is_empty() {
+        return "";
+    }
+
+    if without.ends_with(char::is_whitespace) {
+        without.trim_end()
+    } else {
+        title
+    }
+}
+
+/// Whether a line is an `Acceptance` line, ignoring list markers, emphasis, and case
+fn is_acceptance_line(line: &str) -> bool {
+    let mut text = line.trim_start();
+
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            text = rest.trim_start();
+            break;
+        }
+    }
+
+    let text = text.trim_start_matches(['*', '_', '#', ' ']);
+
+    text.get(..10)
+        .is_some_and(|word| word.eq_ignore_ascii_case("acceptance"))
+        && !text[10..].starts_with(|c: char| c.is_alphanumeric())
 }
 
 /// Finish the open feature heading: store its trimmed body when it was kept, and reset the body
@@ -55,6 +126,7 @@ fn close(features: &mut [Feature], open: &mut Option<(usize, bool)>, body: &mut 
         && let Some(last) = features.last_mut()
     {
         body.trim().clone_into(&mut last.body);
+        last.has_acceptance = last.body.lines().any(is_acceptance_line);
     }
 
     body.clear();
@@ -109,32 +181,69 @@ impl Spec {
     /// Features parsed from the features section, in document order
     #[must_use]
     pub fn features(&self) -> Vec<Feature> {
+        self.parse_features().0
+    }
+
+    /// Feature ids that appear on more than one heading, each once, in first-seen order
+    #[must_use]
+    pub fn duplicate_feature_ids(&self) -> Vec<String> {
+        self.parse_features().1
+    }
+
+    fn parse_features(&self) -> (Vec<Feature>, Vec<String>) {
+        let mut duplicates: Vec<String> = Vec::new();
         let text = self.sections.get(FEATURES).map_or("", String::as_str);
         let mut features: Vec<Feature> = Vec::new();
         // Level of the open feature heading and whether it is a kept one
         let mut open: Option<(usize, bool)> = None;
         let mut body = String::new();
-        let mut fenced = false;
+        let mut fence: Option<Fence> = None;
 
         for line in text.lines() {
-            if line.trim_start().starts_with("```") {
-                fenced = !fenced;
+            let was_fenced = fence.is_some();
+
+            if let Some((seen, blank)) = fence_of(line) {
+                match fence {
+                    None => fence = Some(seen),
+                    Some(open_fence)
+                        if seen.marker == open_fence.marker
+                            && seen.length >= open_fence.length
+                            && blank =>
+                    {
+                        fence = None;
+                    }
+                    Some(_) => {}
+                }
             }
 
-            if !fenced {
+            if !was_fenced && fence.is_none() {
                 if let Some(found) = FEATURE_HEADING.captures(line)
-                    && let Ok(number) = found[2].parse::<u64>()
+                    && let Ok(number) = found[3].parse::<u64>()
                 {
                     close(&mut features, &mut open, &mut body);
 
                     let id = format!("F{number}");
                     let keep = !features.iter().any(|feature| feature.id == id);
 
+                    if !keep && !duplicates.contains(&id) {
+                        duplicates.push(id.clone());
+                    }
+
                     if keep {
+                        let mut title = strip_closing_hashes(found[4].trim());
+
+                        // `**F1: title**`: the bold run opened before the id closes after the title
+                        if let Some(bold) = found.get(2)
+                            && let Some(inner) = title.strip_suffix(bold.as_str())
+                        {
+                            title = inner.trim_end();
+                        }
+
                         features.push(Feature {
                             id,
-                            title: found[3].trim().trim_end_matches('#').trim().to_owned(),
+                            title: title.to_owned(),
                             body: String::new(),
+                            has_acceptance: false,
                         });
                     }
 
@@ -159,7 +268,7 @@ impl Spec {
 
         close(&mut features, &mut open, &mut body);
 
-        features
+        (features, duplicates)
     }
 
     /// Sections whose content is empty or whitespace, in outline order
@@ -264,6 +373,8 @@ mod tests {
             spec_with_features("## F1: Original\nkept\n## F1: Again\ndropped\n## F2: Next\nok\n");
         let features = spec.features();
 
+        assert_eq!(spec.duplicate_feature_ids(), ["F1"]);
+
         assert_eq!(features.len(), 2);
         assert_eq!(features[0].title, "Original");
         assert_eq!(features[0].body, "kept");
@@ -275,6 +386,55 @@ mod tests {
         let spec = spec_with_features("## F1: Real\n```\n## F2: Fake\n```\n");
 
         assert_eq!(spec.features().len(), 1);
+    }
+
+    #[test]
+    fn keeps_a_trailing_hash_that_belongs_to_the_title() {
+        let spec =
+            spec_with_features("## F1: Parse C#\nx\n## F2: Closed ##\ny\n## F3: Plain#\nz\n");
+        let titles: Vec<String> = spec.features().into_iter().map(|f| f.title).collect();
+
+        assert_eq!(titles, ["Parse C#", "Closed", "Plain#"]);
+    }
+
+    #[test]
+    fn tilde_and_longer_fences_hide_headings() {
+        let spec = spec_with_features(
+            "## F1: Real\n~~~\n## F2: Fake\n~~~\n\
+             ````\n```\n## F3: Still fake\n```\n````\n\
+             ```\n~~~\n## F4: Fake too\n```\n## F5: After\nok\n",
+        );
+        let ids: Vec<String> = spec.features().into_iter().map(|f| f.id).collect();
+
+        assert_eq!(ids, ["F1", "F5"]);
+    }
+
+    #[test]
+    fn indented_and_bold_headings_parse() {
+        let spec = spec_with_features(
+            "  ## F1: Indented\na\n## **F2**: Bold id\nb\n## **F3: Bold all**\nc\n    ## F4: code block\n",
+        );
+        let features = spec.features();
+        let pairs: Vec<(&str, &str)> = features
+            .iter()
+            .map(|f| (f.id.as_str(), f.title.as_str()))
+            .collect();
+
+        assert_eq!(
+            pairs,
+            [("F1", "Indented"), ("F2", "Bold id"), ("F3", "Bold all")]
+        );
+        assert!(features[2].body.contains("## F4"));
+    }
+
+    #[test]
+    fn acceptance_lines_are_detected() {
+        let spec = spec_with_features(
+            "## F1: A\nAcceptance: ok\n## F2: B\n**Acceptance**: ok\n## F3: C\n- acceptance criteria:\n## F4: D\njust prose\n## F5: E\nAcceptances of x\n## F6: F\n",
+        );
+        let flags: Vec<bool> = spec.features().iter().map(|f| f.has_acceptance).collect();
+
+        assert_eq!(flags, [true, true, true, false, false, false]);
     }
 
     #[test]
