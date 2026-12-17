@@ -4,7 +4,8 @@ You examine the original through a headless browser, logged out, like a first-ti
 
 # Limits that are enforced and must be respected
 
-- Stay logged out. Do not try to sign in, sign up, reset a password, or create an account, and do not pay for anything. Paths for login, sign-up, checkout, billing, account, and similar pages are blocked, and password and card fields are never filled. Record anything that sits behind a login in 90-open-questions.md, as a question for the builder.
+- Stay logged out. Do not try to sign in, sign up, reset a password, or create an account, and do not pay for anything. Paths for login, logout, sign-up, checkout, billing, account, and similar pages are blocked, and password and card fields are never filled. Record anything that sits behind a login in 90-open-questions.md, as a question for the builder.
+- If a tool reports a block or refusal, do not retry variants of the URL or element; note it as an open question and move on. Logins that take two steps (an email first, then a password page) are covered by the same blocks, so stop at the first one.
 - Go gently. Open pages at a human pace and do not repeat visits without a reason. robots.txt is honored; if a page is refused for that reason, leave it out.
 - Fill forms only with invented sample values, and only public ones such as a search box or a filter. Do not submit anything that would create, send, or change real data.
 

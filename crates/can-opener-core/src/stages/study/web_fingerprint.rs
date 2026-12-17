@@ -311,8 +311,11 @@ mod tests {
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use url::Url;
+
     use super::{analyze, fingerprint, render_markdown};
     use crate::stages::study::web_robots::{RobotsCache, http_client};
+    use crate::stages::study::web_tools::NavGuard;
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -496,7 +499,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client().unwrap();
+        let guard = NavGuard::new(&Url::parse(&server.uri()).unwrap()).unwrap();
+        let client = http_client(&guard).unwrap();
         let robots = RobotsCache::new(client.clone());
         let open = url::Url::parse(&server.uri()).unwrap();
         let facts = fingerprint(&client, &robots, &open).await.unwrap();
@@ -510,5 +514,31 @@ mod tests {
             fingerprint(&client, &robots, &closed).await.unwrap().len(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn redirects_into_blocked_paths_yield_no_facts() {
+        let server = MockServer::start().await;
+
+        Mock::given(path("/"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/login"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("server", "caddy")
+                    .set_body_string("<script src=\"/_next/static/a.js\"></script>"),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let open = Url::parse(&server.uri()).unwrap();
+        let guard = NavGuard::new(&open).unwrap();
+        let client = http_client(&guard).unwrap();
+        let robots = RobotsCache::new(client.clone());
+
+        assert_eq!(fingerprint(&client, &robots, &open).await.unwrap().len(), 0);
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! Every rule is enforced here in code, not left to the prompt: navigation stays on the target's
 //! registrable domain, robots.txt is honored, login-like paths are refused, password and card
-//! fields are never typed into, and forms with a password field are never submitted. Network
-//! logs carry shapes, never values
+//! fields are never typed into, and nothing is submitted from a page with a password field.
+//! Network logs carry shapes, never values
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::sync::Mutex as StdMutex;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use url::Url;
@@ -35,8 +36,14 @@ const MAX_TYPED_CHARS: usize = 500;
 /// Deepest level of a JSON shape
 const MAX_SHAPE_DEPTH: usize = 6;
 
-/// Most keys of one object kept in a shape
-const MAX_SHAPE_KEYS: usize = 100;
+/// Most keys an object may have before its keys are treated as data and collapsed
+const MAX_SHAPE_KEYS: usize = 50;
+
+/// Longest object key kept in a shape
+const MAX_KEY_CHARS: usize = 64;
+
+/// Most redirect hops the HTTP clients follow
+const MAX_REDIRECTS: usize = 5;
 
 /// Longest shape printed per request, in characters
 const MAX_SHAPE_CHARS: usize = 4000;
@@ -47,10 +54,13 @@ const MAX_NET_ROWS: usize = 100;
 /// Fewest time between two navigations
 const NAV_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Path segments that mean login, sign-up, payment, or account pages
-const BLOCKED_SEGMENTS: [&str; 16] = [
-    "login", "signin", "sign-in", "signup", "sign-up", "register", "auth", "oauth", "sso",
-    "checkout", "billing", "payment", "account", "password", "reset", "logout",
+/// Words that mean login, sign-up, payment, or account pages
+///
+/// `logout` is blocked too: a visitor has no session to end, and logout links can change state.
+/// Spelled-out pairs such as `sign-in` and `log-in` are matched by joining adjacent words
+const BLOCKED_SEGMENTS: [&str; 14] = [
+    "login", "signin", "signup", "register", "auth", "oauth", "sso", "checkout", "billing",
+    "payment", "account", "password", "reset", "logout",
 ];
 
 const LOGIN_NOTE: &str = "logged-in study is not supported in this version; note anything behind \
@@ -65,9 +75,13 @@ pub struct NavGuard {
 impl NavGuard {
     /// A guard that confines navigation to the registrable domain of `start`
     ///
-    /// Returns `None` when the URL has no host
+    /// Returns `None` when the URL has no host or carries credentials
     #[must_use]
     pub fn new(start: &Url) -> Option<Self> {
+        if has_userinfo(start) {
+            return None;
+        }
+
         start.host_str().map(|host| Self {
             domain: registrable_domain(host),
         })
@@ -80,7 +94,7 @@ impl NavGuard {
             .is_some_and(|host| registrable_domain(host) == self.domain)
     }
 
-    /// Check scheme, domain, and path rules for a navigation to `url`
+    /// Check scheme, credentials, domain, and path rules for a navigation to `url`
     ///
     /// # Errors
     ///
@@ -91,6 +105,10 @@ impl NavGuard {
                 "only http and https pages can be opened, not {}",
                 url.scheme()
             ));
+        }
+
+        if has_userinfo(url) {
+            return Err("addresses with a username or password are not opened".to_owned());
         }
 
         if !self.in_domain(url) {
@@ -108,28 +126,81 @@ impl NavGuard {
 
         Ok(())
     }
+
+    /// A redirect policy for HTTP clients: every hop passes [`NavGuard::check`], at most five
+    /// hops
+    #[must_use]
+    pub fn redirect_policy(&self) -> reqwest::redirect::Policy {
+        let guard = self.clone();
+
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+
+            match guard.check(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(message) => attempt.error(message),
+            }
+        })
+    }
 }
 
-/// The first path segment that marks a login, payment, or account page
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// The first word in the path, fragment, or query keys that marks a login, payment, or account
+/// page
+///
+/// Each part is percent-decoded until it stops changing (three rounds at most), lowercased, and
+/// split on every character that is not a letter or digit, so `/login;jsessionid=1`, `/login%2f`,
+/// `/%6Cogin`, `/Sign-In`, and `/#/login` are all caught. `logout` is blocked as well
 #[must_use]
 pub fn blocked_segment(url: &Url) -> Option<String> {
-    let segments = url.path_segments()?;
+    let mut parts: Vec<String> = vec![url.path().to_owned()];
 
-    for raw in segments {
-        let segment = percent_decode(raw).to_ascii_lowercase();
-        let stem = segment
-            .rsplit_once('.')
-            .map_or(segment.as_str(), |(stem, _)| stem);
+    if let Some(fragment) = url.fragment() {
+        parts.push(fragment.to_owned());
+    }
 
-        if BLOCKED_SEGMENTS.contains(&stem) {
-            return Some(stem.to_owned());
+    for (key, _) in url.query_pairs() {
+        parts.push(key.into_owned());
+    }
+
+    parts.iter().find_map(|part| blocked_word(part))
+}
+
+fn blocked_word(part: &str) -> Option<String> {
+    let mut decoded = part.to_owned();
+
+    for _ in 0..3 {
+        let next = percent_decode(&decoded);
+
+        if next == decoded {
+            break;
         }
 
-        if let Some(token) = stem
-            .split(['-', '_', '.'])
-            .find(|token| BLOCKED_SEGMENTS.contains(token))
-        {
-            return Some(token.to_owned());
+        decoded = next;
+    }
+
+    let decoded = decoded.to_ascii_lowercase();
+    let words: Vec<&str> = decoded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+
+    for (index, word) in words.iter().enumerate() {
+        if BLOCKED_SEGMENTS.contains(word) {
+            return Some((*word).to_owned());
+        }
+
+        if let Some(next) = words.get(index + 1) {
+            let joined = format!("{word}{next}");
+
+            if BLOCKED_SEGMENTS.contains(&joined.as_str()) {
+                return Some(joined);
+            }
         }
     }
 
@@ -163,7 +234,8 @@ fn percent_decode(raw: &str) -> String {
 /// Why typing into `element` is refused, if it is
 ///
 /// Password inputs, and fields whose name, id, label, or autocomplete hint suggests a password,
-/// card number, security code, or social security number
+/// card number, security code, one-time code, or social security number. Username and email
+/// fields are refused when the page or form also has a password field, since that is a login
 #[must_use]
 pub fn sensitive_field(element: &ElementInfo) -> Option<&'static str> {
     use std::sync::LazyLock;
@@ -177,6 +249,43 @@ pub fn sensitive_field(element: &ElementInfo) -> Option<&'static str> {
 
     if element.input_type.as_deref() == Some("password") {
         return Some("password fields are never filled in");
+    }
+
+    let tokens: Vec<String> = element
+        .autocomplete
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    if tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "current-password" | "new-password" | "one-time-code"
+        ) || token.starts_with("cc-")
+    }) {
+        return Some(
+            "this field takes a password, card detail, or one-time code, so it is never filled in",
+        );
+    }
+
+    let login_context = element.form_has_password || element.page_has_password;
+
+    if login_context
+        && (tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "username" | "email"))
+            || matches!(element.input_type.as_deref(), Some("email"))
+            || element.name.iter().chain(element.id.iter()).any(|hint| {
+                let hint = hint.to_ascii_lowercase();
+
+                ["user", "email", "login"]
+                    .iter()
+                    .any(|word| hint.contains(word))
+            }))
+    {
+        return Some("this looks like a login form, so its fields are never filled in");
     }
 
     let hints = [
@@ -196,7 +305,9 @@ pub fn sensitive_field(element: &ElementInfo) -> Option<&'static str> {
 /// The shape of a JSON value: keys and value types, never values
 ///
 /// Objects keep their keys, arrays are summarized by the shape of their first element, and
-/// anything deeper than six levels becomes `"..."`
+/// anything deeper than six levels becomes `"..."`. An object whose keys are themselves data
+/// (an email, UUID, long hex or base64 token, a number, or more than 50 keys at once) collapses
+/// to one `"<key>"` entry, so identifiers used as keys never reach the agent
 #[must_use]
 pub fn json_shape(value: &Value) -> Value {
     shape_at(value, 0)
@@ -226,17 +337,20 @@ fn shape_at(value: &Value, depth: usize) -> Value {
                 return json!("...");
             }
 
+            let data_keys = map.len() > MAX_SHAPE_KEYS
+                || map.keys().any(|key| looks_like_value(key) || odd_key(key));
             let mut out = serde_json::Map::new();
 
-            for (key, inner) in map.iter().take(MAX_SHAPE_KEYS) {
-                out.insert(key.clone(), shape_at(inner, depth + 1));
+            if data_keys {
+                if let Some(first) = map.values().next() {
+                    out.insert("<key>".to_owned(), shape_at(first, depth + 1));
+                }
+
+                return Value::Object(out);
             }
 
-            if map.len() > MAX_SHAPE_KEYS {
-                out.insert(
-                    "...".to_owned(),
-                    json!(format!("{} more keys", map.len() - MAX_SHAPE_KEYS)),
-                );
+            for (key, inner) in map {
+                out.insert(key.clone(), shape_at(inner, depth + 1));
             }
 
             Value::Object(out)
@@ -244,12 +358,86 @@ fn shape_at(value: &Value, depth: usize) -> Value {
     }
 }
 
-/// `METHOD /path?key1&key2 -> status`, with query values dropped
+/// Keys too long or with control characters are not field names
+fn odd_key(key: &str) -> bool {
+    key.chars().count() > MAX_KEY_CHARS || key.chars().any(char::is_control)
+}
+
+/// Whether `text` looks like a value rather than a name: a number, UUID, email, hex string of
+/// eight or more characters, or a base64-like token of sixteen or more
+fn looks_like_value(text: &str) -> bool {
+    use std::sync::LazyLock;
+
+    static UUID: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$")
+            .expect("uuid pattern is valid")
+    });
+
+    if text.is_empty() {
+        return false;
+    }
+
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+
+    if UUID.is_match(text) {
+        return true;
+    }
+
+    if let Some((local, host)) = text.split_once('@')
+        && !local.is_empty()
+        && host.contains('.')
+    {
+        return true;
+    }
+
+    if text.len() >= 8 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+
+    let tokenish = text.len() >= 16
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=' | b'.')
+        });
+
+    if !tokenish {
+        return false;
+    }
+
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    let upper = text.bytes().any(|b| b.is_ascii_uppercase());
+    let lower = text.bytes().any(|b| b.is_ascii_lowercase());
+    let separated = text.bytes().any(|b| matches!(b, b'_' | b'-' | b'.'));
+
+    (upper && lower && digits > 0) || (digits >= 3 && !separated && (upper || lower))
+}
+
+/// A path segment, or query key, with identifiers and tokens replaced by `{id}`
+fn redact_part(raw: &str) -> String {
+    let decoded = percent_decode(raw);
+
+    if looks_like_value(&decoded) || odd_key(&decoded) {
+        "{id}".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Whether a path is a GraphQL endpoint, whose request and response bodies are never described
+fn is_graphql(url: &Url) -> bool {
+    url.path()
+        .split('/')
+        .any(|segment| segment.to_ascii_lowercase().starts_with("graphql"))
+}
+
+/// `METHOD /path?key1&key2 -> status`, with query values dropped and identifiers in the path
+/// and query keys replaced by `{id}`
 fn describe_request(record: &NetRecord, url: &Url) -> String {
     let mut keys: Vec<String> = Vec::new();
 
     for (key, _) in url.query_pairs() {
-        let key = key.into_owned();
+        let key = redact_part(&key);
 
         if !keys.contains(&key) {
             keys.push(key);
@@ -261,13 +449,14 @@ fn describe_request(record: &NetRecord, url: &Url) -> String {
     } else {
         format!("?{}", keys.join("&"))
     };
+    let path: Vec<String> = url.path().split('/').map(redact_part).collect();
+    let status = if record.status == 0 {
+        "failed".to_owned()
+    } else {
+        record.status.to_string()
+    };
 
-    format!(
-        "{} {}{query} -> {}",
-        record.method,
-        url.path(),
-        record.status
-    )
+    format!("{} {}{query} -> {status}", record.method, path.join("/"))
 }
 
 /// State shared by the browser tools
@@ -276,19 +465,31 @@ struct WebContext {
     guard: NavGuard,
     robots: RobotsCache,
     start: Url,
+    /// The last page that passed every rule, the base for relative URLs and the place to return to
+    last_good: StdMutex<Option<Url>>,
     last_nav: Mutex<Option<Instant>>,
     interval: Duration,
 }
 
 impl WebContext {
-    /// Resolve `raw` against the current page (or the start page before any navigation)
-    async fn resolve(&self, raw: &str) -> Result<Url, String> {
-        let base = self.session.current_url().await.map_or_else(
-            || self.start.clone(),
-            |current| Url::parse(&current).unwrap_or_else(|_| self.start.clone()),
-        );
+    fn base(&self) -> Url {
+        self.last_good
+            .lock()
+            .ok()
+            .and_then(|good| good.clone())
+            .unwrap_or_else(|| self.start.clone())
+    }
 
-        base.join(raw.trim())
+    fn mark_good(&self, url: &Url) {
+        if let Ok(mut good) = self.last_good.lock() {
+            *good = Some(url.clone());
+        }
+    }
+
+    /// Resolve `raw` against the last good page (or the start page before any navigation)
+    fn resolve(&self, raw: &str) -> Result<Url, String> {
+        self.base()
+            .join(raw.trim())
             .map_err(|_| format!("`{raw}` is not a valid URL"))
     }
 
@@ -304,6 +505,25 @@ impl WebContext {
         }
 
         Ok(())
+    }
+
+    /// Undo a blocked navigation by reloading the last good page, unless the browser is already
+    /// on it
+    ///
+    /// History is not trusted: a refused load can leave an error page or `about:blank` on top,
+    /// and going back could land on an older page than the last good one
+    async fn recover(&self) {
+        // Nothing is loaded yet, so there is nowhere to return to
+        let Some(current) = self.session.current_url().await else {
+            return;
+        };
+        let base = self.base();
+
+        if Url::parse(&current).is_ok_and(|url| url == base) {
+            return;
+        }
+
+        let _ = self.session.goto(base.as_str()).await;
     }
 
     /// Wait until at least one interval has passed since the last navigation
@@ -349,6 +569,7 @@ pub fn web_tools_paced(
         guard: NavGuard::new(start)?,
         robots,
         start: start.clone(),
+        last_good: StdMutex::new(None),
         last_nav: Mutex::new(None),
         interval,
     });
@@ -374,8 +595,9 @@ impl Tool for Navigate {
             description:
                 "Open a page of the site under study. The URL may be absolute or relative \
                           to the current page. Only the site's own domain and subdomains can be \
-                          opened, robots.txt is honored, and login, sign-up, payment, and account \
-                          pages are blocked. At most one navigation per second"
+                          opened, robots.txt is honored, and login, logout, sign-up, payment, and \
+                          account pages are blocked (any path, fragment, or query word that means \
+                          one). At most one navigation per second"
                     .to_owned(),
             schema: schema(
                 &json!({ "url": { "type": "string", "description": "Absolute or relative URL" } }),
@@ -389,7 +611,7 @@ impl Tool for Navigate {
         let Some(raw) = input["url"].as_str() else {
             return ToolOutput::Error("url is required".to_owned());
         };
-        let url = match ctx.resolve(raw).await {
+        let url = match ctx.resolve(raw) {
             Ok(url) => url,
             Err(message) => return ToolOutput::Error(message),
         };
@@ -402,18 +624,30 @@ impl Tool for Navigate {
 
         let loaded = match ctx.session.goto(url.as_str()).await {
             Ok(loaded) => loaded,
-            Err(message) => return ToolOutput::Error(message),
+            Err(message) => {
+                ctx.recover().await;
+
+                return ToolOutput::Error(message);
+            }
         };
 
         // A redirect may have left the rules even though the first URL passed
-        if let Ok(landed) = Url::parse(&loaded.url)
-            && let Err(message) = ctx.permit(&landed).await
-        {
-            let _ = ctx.session.back().await;
+        let landed = Url::parse(&loaded.url).map_err(|_| "unreadable address".to_owned());
+        let verdict = match &landed {
+            Ok(landed) => ctx.permit(landed).await,
+            Err(message) => Err(message.clone()),
+        };
+
+        if let Err(message) = verdict {
+            ctx.recover().await;
 
             return ToolOutput::Error(format!(
                 "the page redirected somewhere not allowed: {message}"
             ));
+        }
+
+        if let Ok(landed) = &landed {
+            ctx.mark_good(landed);
         }
 
         ToolOutput::Text(format!("Opened {}\nTitle: {}\n", loaded.url, loaded.title))
@@ -539,8 +773,9 @@ impl Tool for Click {
             name: "click".to_owned(),
             description: "Click an element by its ref from read_page. Links are checked against the \
                           navigation rules before the click; a click that lands on a page the rules \
-                          forbid is undone. Buttons that submit a form containing a password field \
-                          are refused"
+                          forbid is undone. Buttons and other submit-like elements are refused on \
+                          any page that has a password field, and when the form posts to a \
+                          blocked path. New tabs and pop-ups are not opened"
                 .to_owned(),
             schema: schema(
                 &json!({ "ref": { "type": "string", "description": "Element ref such as e12" } }),
@@ -559,13 +794,29 @@ impl Tool for Click {
             Err(message) => return ToolOutput::Error(message),
         };
 
-        if element.is_submit && element.form_has_password {
+        let submit_like = element.is_submit || element.submit_like;
+
+        // Logins are refused even when the form is built without a form element, so any
+        // submit-like control is off limits on a page that shows a password field
+        if submit_like && (element.form_has_password || element.page_has_password) {
             return ToolOutput::Error(format!(
-                "this button submits a form with a password field, which is refused: {LOGIN_NOTE}"
+                "this page has a password field, so buttons that could submit it are refused: {LOGIN_NOTE}"
             ));
         }
 
-        let mut navigates = element.is_submit;
+        if submit_like
+            && let Some(action) = element
+                .form_action
+                .as_deref()
+                .and_then(|action| Url::parse(action).ok())
+            && let Err(message) = ctx.guard.check(&action)
+        {
+            return ToolOutput::Error(format!(
+                "this control submits to an address that is not allowed: {message}"
+            ));
+        }
+
+        let mut navigates = submit_like;
 
         if let Some(href) = &element.href {
             match href_target(href) {
@@ -598,17 +849,22 @@ impl Tool for Click {
             ));
         }
 
-        let violation = match Url::parse(&after) {
-            Ok(url) => ctx.permit(&url).await.err(),
+        let landed = Url::parse(&after);
+        let violation = match &landed {
+            Ok(url) => ctx.permit(url).await.err(),
             Err(_) => Some("the page moved to an address that could not be read".to_owned()),
         };
 
         if let Some(message) = violation {
-            let _ = ctx.session.back().await;
+            ctx.recover().await;
 
             return ToolOutput::Error(format!(
                 "the click led to a page that is not allowed, so it was undone: {message}"
             ));
+        }
+
+        if let Ok(url) = &landed {
+            ctx.mark_good(url);
         }
 
         ToolOutput::Text(format!("Clicked {element_ref}; now at {after}\n"))
@@ -754,9 +1010,17 @@ impl Tool for NetworkLog {
             rows += 1;
             out.push_str(&describe_request(record, &url));
 
+            // GraphQL operations carry names and variables, so only the fact of the call is kept
+            if is_graphql(&url) {
+                out.push_str(" graphql\n");
+
+                continue;
+            }
+
             let shape = record
                 .body
                 .as_deref()
+                .filter(|_| record.mime.to_ascii_lowercase().contains("json"))
                 .and_then(|body| serde_json::from_str::<Value>(body).ok())
                 .map(|value| json_shape(&value));
 
@@ -808,6 +1072,10 @@ mod tests {
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).unwrap()
+    }
+
+    fn robots_for(start: &Url) -> RobotsCache {
+        RobotsCache::new(http_client(&NavGuard::new(start).unwrap()).unwrap())
     }
 
     #[test]
@@ -865,6 +1133,23 @@ mod tests {
             "https://e.com/reset",
             "https://e.com/login.php",
             "https://e.com/%6Cogin",
+            "https://e.com/login;jsessionid=1",
+            "https://e.com/login%20",
+            "https://e.com/login%2f",
+            "https://e.com/login%252f",
+            "https://e.com/%256Cogin",
+            "https://e.com/login~",
+            "https://e.com/login+x",
+            "https://e.com/#/login",
+            "https://e.com/app#!/Sign-In",
+            "https://e.com/LOGIN",
+            "https://e.com/Sign-In",
+            "https://e.com/log-in",
+            "https://e.com/logout",
+            "https://e.com/api/logout.json",
+            "https://e.com/x?login=1",
+            "https://e.com/x?next=a&Sign_In=1",
+            "https://e.com/a/b/%2e%2e/login",
         ] {
             assert!(blocked_segment(&url(blocked)).is_some(), "{blocked}");
         }
@@ -881,6 +1166,50 @@ mod tests {
             // `logins-explained-not` has no exact token, so it passes
             assert!(found.is_none(), "{fine}: {found:?}");
         }
+    }
+
+    #[test]
+    fn guard_treats_private_suffix_tenants_as_separate_sites() {
+        let guard = NavGuard::new(&url("https://a.github.io/")).unwrap();
+
+        assert!(guard.check(&url("https://a.github.io/x")).is_ok());
+        assert!(guard.check(&url("https://www.a.github.io/x")).is_ok());
+        assert!(guard.check(&url("https://b.github.io/x")).is_err());
+        assert!(guard.check(&url("https://github.io/x")).is_err());
+
+        let com = NavGuard::new(&url("https://a.example.com.cn/")).unwrap();
+
+        assert!(com.check(&url("https://example.com.cn/")).is_ok());
+        assert!(com.check(&url("https://other.com.cn/")).is_err());
+
+        // IP literals are confined to the exact host
+        let ip = NavGuard::new(&url("http://10.1.2.3/")).unwrap();
+
+        assert!(ip.check(&url("http://10.1.2.3/x")).is_ok());
+        assert!(ip.check(&url("http://10.1.2.4/x")).is_err());
+
+        // A trailing dot and the case of a host do not make a second site
+        assert!(guard.check(&url("https://A.GITHUB.IO./x")).is_ok());
+
+        // Credentials are never opened or accepted
+        assert!(NavGuard::new(&url("https://user:pw@a.github.io/")).is_none());
+        assert!(guard.check(&url("https://user@a.github.io/x")).is_err());
+
+        let idn = NavGuard::new(&url("https://b\u{fc}cher.example/")).unwrap();
+
+        assert!(idn.check(&url("https://xn--bcher-kva.example/x")).is_ok());
+    }
+
+    #[test]
+    fn redirect_policy_checks_each_hop() {
+        let guard = NavGuard::new(&url("https://example.com/")).unwrap();
+
+        // The policy itself is exercised end to end by the robots and fingerprint tests; this
+        // pins the pieces it is built from
+        assert!(guard.check(&url("https://example.com/a")).is_ok());
+        assert!(guard.check(&url("https://example.com/login")).is_err());
+        assert!(guard.check(&url("https://elsewhere.net/a")).is_err());
+        let _ = guard.redirect_policy();
     }
 
     fn field(kind: &str, name: &str, id: &str, label: &str) -> ElementInfo {
@@ -929,6 +1258,84 @@ mod tests {
     }
 
     #[test]
+    fn autocomplete_hints_and_login_context_refuse_fields() {
+        let hinted = |hint: &str| ElementInfo {
+            tag: "input".to_owned(),
+            input_type: Some("text".to_owned()),
+            autocomplete: Some(hint.to_owned()),
+            ..ElementInfo::default()
+        };
+
+        for hint in [
+            "current-password",
+            "new-password",
+            "one-time-code",
+            "cc-number",
+            "cc-exp-month",
+            "shipping cc-csc",
+        ] {
+            assert!(sensitive_field(&hinted(hint)).is_some(), "{hint}");
+        }
+
+        // Usernames and emails are fine on their own, and refused next to a password field
+        for hint in ["username", "email"] {
+            let mut element = hinted(hint);
+
+            assert!(sensitive_field(&element).is_none(), "{hint}");
+
+            element.page_has_password = true;
+
+            assert!(
+                sensitive_field(&element).is_some(),
+                "{hint} on a login page"
+            );
+
+            element.page_has_password = false;
+            element.form_has_password = true;
+
+            assert!(
+                sensitive_field(&element).is_some(),
+                "{hint} in a login form"
+            );
+        }
+
+        let mut search = field("text", "q", "search", "Search");
+
+        search.page_has_password = true;
+
+        assert!(sensitive_field(&search).is_none());
+    }
+
+    #[test]
+    fn shapes_collapse_keys_that_are_data() {
+        let body = json!({
+            "byEmail": { "someone@secret.test": { "n": 1 }, "other@secret.test": { "n": 2 } },
+            "byUuid": { "123e4567-e89b-12d3-a456-426614174000": [1] },
+            "byNumber": { "10492": "a", "10493": "b" },
+            "byHex": { "deadbeefcafe0123": true },
+            "byToken": { "Zm9vYmFyYmF6cXV4MTIz": null },
+            "plain": { "created_at": 1, "display_name": "x" },
+        });
+        let shape = json_shape(&body);
+
+        assert_eq!(shape["byEmail"], json!({ "<key>": { "n": "number" } }));
+        assert_eq!(shape["byUuid"], json!({ "<key>": ["number"] }));
+        assert_eq!(shape["byNumber"], json!({ "<key>": "string" }));
+        assert_eq!(shape["byHex"], json!({ "<key>": "boolean" }));
+        assert_eq!(shape["byToken"], json!({ "<key>": "null" }));
+        assert_eq!(
+            shape["plain"],
+            json!({ "created_at": "number", "display_name": "string" })
+        );
+
+        let text = shape.to_string();
+
+        for hidden in ["secret.test", "123e4567", "10492", "deadbeef", "Zm9v"] {
+            assert!(!text.contains(hidden), "{hidden} in {text}");
+        }
+    }
+
+    #[test]
     fn shapes_carry_types_never_values() {
         let body = json!({
             "id": 7,
@@ -973,11 +1380,21 @@ mod tests {
         assert!(!text.contains("leaf"));
 
         let wide: serde_json::Map<String, Value> =
-            (0..150).map(|i| (format!("k{i:03}"), json!(i))).collect();
-        let shape = json_shape(&Value::Object(wide));
+            (0..51).map(|i| (format!("k{i:03}"), json!(i))).collect();
 
-        assert_eq!(shape.as_object().unwrap().len(), 101);
-        assert_eq!(shape["..."], "50 more keys");
+        // More than fifty keys means the keys are data
+        assert_eq!(
+            json_shape(&Value::Object(wide)),
+            json!({ "<key>": "number" })
+        );
+
+        let fifty: serde_json::Map<String, Value> =
+            (0..50).map(|i| (format!("k{i:03}"), json!(i))).collect();
+
+        assert_eq!(
+            json_shape(&Value::Object(fifty)).as_object().unwrap().len(),
+            50
+        );
         assert_eq!(json_shape(&json!(3.5)), "number");
     }
 
@@ -1031,7 +1448,7 @@ mod tests {
         let tools = web_tools_paced(
             session.clone(),
             &url(&base),
-            RobotsCache::new(http_client().unwrap()),
+            robots_for(&url(&base)),
             dir.path().join("raw-spec"),
             interval,
         )
@@ -1075,7 +1492,7 @@ mod tests {
         let tools = web_tools_paced(
             session,
             &url("https://example.com/"),
-            RobotsCache::new(http_client().unwrap()),
+            robots_for(&url("https://example.com/")),
             std::env::temp_dir(),
             Duration::ZERO,
         )
@@ -1463,5 +1880,223 @@ mod tests {
         }
 
         assert!(text(site.call("network_log", json!({})).await).contains("No XHR"));
+    }
+
+    fn record(method: &str, url: String, status: u16, mime: &str, body: Option<&str>) -> NetRecord {
+        NetRecord {
+            method: method.to_owned(),
+            url,
+            status,
+            mime: mime.to_owned(),
+            body: body.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn network_log_hides_identifiers_in_paths_and_keys() {
+        let site = site(|base| vec![(format!("{base}/"), page("x", vec![]))]).await;
+        let base = site.base.clone();
+
+        for item in [
+            record(
+                "GET",
+                format!("{base}/api/users/10492/orders"),
+                200,
+                "",
+                None,
+            ),
+            record(
+                "GET",
+                format!("{base}/api/u/123e4567-e89b-12d3-a456-426614174000"),
+                200,
+                "",
+                None,
+            ),
+            record(
+                "GET",
+                format!("{base}/api/files/deadbeefcafe"),
+                200,
+                "",
+                None,
+            ),
+            record(
+                "GET",
+                format!("{base}/api/t/Zm9vYmFyYmF6cXV4MTIzNDU2"),
+                200,
+                "",
+                None,
+            ),
+            record(
+                "GET",
+                format!("{base}/api/by/someone%40secret.test/x"),
+                200,
+                "",
+                None,
+            ),
+            record(
+                "GET",
+                format!("{base}/api/by/someone@secret.test"),
+                200,
+                "",
+                None,
+            ),
+            record(
+                "GET",
+                format!("{base}/api/items?Zm9vYmFyYmF6cXV4MTIzNDU2=1&limit=5"),
+                200,
+                "",
+                None,
+            ),
+        ] {
+            site.session.queue_net(item);
+        }
+
+        let out = text(site.call("network_log", json!({})).await);
+
+        assert!(out.contains("GET /api/users/{id}/orders -> 200"), "{out}");
+        assert_eq!(out.matches("/api/u/{id}").count(), 1, "{out}");
+        assert!(out.contains("/api/files/{id} "), "{out}");
+        assert!(out.contains("/api/t/{id} "), "{out}");
+        assert!(out.contains("/api/by/{id}/x"), "{out}");
+        assert!(out.contains("/api/by/{id} "), "{out}");
+        assert!(out.contains("/api/items?{id}&limit "), "{out}");
+
+        for hidden in ["10492", "123e4567", "deadbeef", "Zm9v", "secret.test"] {
+            assert!(!out.contains(hidden), "{hidden} in {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn network_log_shows_failed_requests_and_hides_graphql_details() {
+        let site = site(|base| vec![(format!("{base}/"), page("x", vec![]))]).await;
+        let base = site.base.clone();
+
+        site.session
+            .queue_net(record("GET", format!("{base}/api/slow"), 0, "", None));
+        site.session.queue_net(record(
+            "POST",
+            format!("{base}/graphql"),
+            200,
+            "application/json",
+            Some(r#"{"data":{"viewerSecretField":{"id":1}}}"#),
+        ));
+        // A body that is not JSON by its type is never parsed, even when it looks like JSON
+        site.session.queue_net(record(
+            "GET",
+            format!("{base}/api/text"),
+            200,
+            "text/plain",
+            Some(r#"{"leak":"yes"}"#),
+        ));
+
+        let out = text(site.call("network_log", json!({})).await);
+
+        assert!(out.contains("GET /api/slow -> failed"), "{out}");
+        assert!(out.contains("POST /graphql -> 200 graphql"), "{out}");
+        assert!(!out.contains("viewerSecretField"), "{out}");
+        assert!(!out.contains("leak"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn submit_like_controls_are_refused_on_a_page_with_a_password_field() {
+        let site = site(|base| {
+            let control = |index: usize, tag: &str, text: &str| ElementInfo {
+                ref_id: format!("e{index}"),
+                tag: tag.to_owned(),
+                text: text.to_owned(),
+                submit_like: true,
+                page_has_password: true,
+                ..ElementInfo::default()
+            };
+            let mut to_login = control(2, "button", "Go on");
+
+            to_login.page_has_password = false;
+            to_login.form_action = Some(format!("{base}/sign-in"));
+
+            let mut fine = control(3, "button", "Search");
+
+            fine.page_has_password = false;
+            fine.form_action = Some(format!("{base}/search"));
+
+            vec![(
+                format!("{base}/"),
+                page(
+                    "form",
+                    vec![
+                        control(0, "button", "Continue"),
+                        control(1, "div", "Also continue"),
+                        to_login,
+                        fine,
+                    ],
+                ),
+            )]
+        })
+        .await;
+
+        site.call("navigate", json!({ "url": "/" })).await;
+
+        for refused in ["e0", "e1"] {
+            let message = error(site.call("click", json!({ "ref": refused })).await);
+
+            assert!(message.contains("password"), "{message}");
+        }
+
+        let action = error(site.call("click", json!({ "ref": "e2" })).await);
+
+        assert!(action.contains("not allowed"), "{action}");
+        assert_eq!(site.session.clicked().len(), 0);
+
+        text(site.call("click", json!({ "ref": "e3" })).await);
+
+        assert_eq!(site.session.clicked(), ["e3"]);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_click_returns_to_the_last_good_page() {
+        let site = site(|base| {
+            let mut home = page("home", vec![link(0, "Docs", &format!("{base}/docs"))]);
+
+            home.clicks.insert("e0".to_owned(), format!("{base}/docs"));
+
+            let mut docs = page(
+                "docs",
+                vec![
+                    link(0, "Next", "next"),
+                    link(1, "Jump", &format!("{base}/docs")),
+                ],
+            );
+
+            docs.clicks
+                .insert("e1".to_owned(), "chrome-error://chromewebdata/".to_owned());
+
+            vec![
+                (format!("{base}/"), home),
+                (format!("{base}/docs"), docs),
+                (format!("{base}/next"), page("next", vec![])),
+                (
+                    "chrome-error://chromewebdata/".to_owned(),
+                    page("err", vec![]),
+                ),
+            ]
+        })
+        .await;
+
+        site.call("navigate", json!({ "url": "/" })).await;
+        text(site.call("click", json!({ "ref": "e0" })).await);
+
+        // The click lands on an error page, which is not a web page, so the docs page returns
+        let message = error(site.call("click", json!({ "ref": "e1" })).await);
+
+        assert!(message.contains("undone"), "{message}");
+        assert_eq!(
+            site.session.current_url_for_test().await,
+            Some(site.url("/docs"))
+        );
+
+        // Relative URLs resolve against the last good page, not the error page
+        assert!(
+            text(site.call("navigate", json!({ "url": "next" })).await)
+                .contains(&site.url("/next"))
+        );
     }
 }

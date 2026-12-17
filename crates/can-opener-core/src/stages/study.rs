@@ -200,9 +200,14 @@ fn finish(
 pub async fn run_web(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutcome> {
     let (start, guard) = web_target(run)?;
     let assets = run.dir(Stage::Study)?.join(ASSETS_DIR);
-    let session = browser::ChromiumSession::launch(std::sync::Arc::new(guard), assets).await?;
+    let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
+    let session =
+        browser::ChromiumSession::launch(std::sync::Arc::new(guard), robots.clone(), assets)
+            .await?;
 
-    run_web_with(run, provider, std::sync::Arc::new(session), &start).await
+    // Dropping the session on cancellation or panic kills the browser, and `close` ends it on
+    // every normal path, including an agent error
+    run_web_shared(run, provider, std::sync::Arc::new(session), &start, robots).await
 }
 
 /// [`run_web`] with the browser supplied, closing it when done
@@ -216,7 +221,21 @@ pub async fn run_web_with(
     session: std::sync::Arc<dyn browser::BrowserSession>,
     start: &url::Url,
 ) -> Result<StudyOutcome> {
-    let result = study_web(run, provider, &session, start).await;
+    let guard = web_tools::NavGuard::new(start)
+        .ok_or_else(|| stage_error("the web target URL has no host"))?;
+    let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
+
+    run_web_shared(run, provider, session, start, robots).await
+}
+
+async fn run_web_shared(
+    run: &mut Run,
+    provider: &dyn Provider,
+    session: std::sync::Arc<dyn browser::BrowserSession>,
+    start: &url::Url,
+    robots: web_robots::RobotsCache,
+) -> Result<StudyOutcome> {
+    let result = study_web(run, provider, &session, start, robots).await;
 
     session.close().await;
 
@@ -229,7 +248,7 @@ fn web_target(run: &Run) -> Result<(url::Url, web_tools::NavGuard)> {
     };
     let start = url::Url::parse(url).map_err(|_| stage_error("the web target URL is invalid"))?;
     let guard = web_tools::NavGuard::new(&start)
-        .ok_or_else(|| stage_error("the web target URL has no host"))?;
+        .ok_or_else(|| stage_error("the web target URL has no host or carries credentials"))?;
 
     Ok((start, guard))
 }
@@ -239,10 +258,12 @@ async fn study_web(
     provider: &dyn Provider,
     session: &std::sync::Arc<dyn browser::BrowserSession>,
     start: &url::Url,
+    robots: web_robots::RobotsCache,
 ) -> Result<StudyOutcome> {
     let study = run.dir(Stage::Study)?;
-    let client = web_robots::http_client()?;
-    let robots = web_robots::RobotsCache::new(client.clone());
+    let guard = web_tools::NavGuard::new(start)
+        .ok_or_else(|| stage_error("the web target URL has no host"))?;
+    let client = web_robots::http_client(&guard)?;
     let facts = web_fingerprint::fingerprint(&client, &robots, start).await?;
     let table = web_fingerprint::render_markdown(&facts);
     let raw_spec = seed_raw_spec(&study, &facts, &table)?;

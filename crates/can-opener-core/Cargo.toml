@@ -20,6 +20,7 @@ directories = "6"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ignore = "0.4"
+psl = "2"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }

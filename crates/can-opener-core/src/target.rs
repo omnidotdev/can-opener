@@ -19,9 +19,6 @@ pub enum Target {
 /// Forge hosts whose `<owner>/<repo>` paths are always git repositories
 const FORGE_HOSTS: [&str; 2] = ["github.com", "gitlab.com"];
 
-/// Common two-part public suffixes, so `example.co.uk` names `example` rather than `co`
-const TWO_PART_SUFFIXES: [&str; 4] = ["co.uk", "com.au", "co.jp", "com.br"];
-
 impl Target {
     /// Classify a user-supplied target string
     ///
@@ -280,53 +277,34 @@ fn web_name(raw: &str) -> String {
 
 /// The registrable domain of a host: `app.example.co.uk` gives `example.co.uk`
 ///
-/// IP addresses, `localhost`, and other single-label hosts come back unchanged
+/// Uses the Public Suffix List, private section included, so `a.github.io` and `b.github.io` are
+/// different sites. The host is lowercased, stripped of a trailing dot, and converted to
+/// punycode. IP addresses are returned as the exact host, and so are hosts that are themselves a
+/// public suffix (including `localhost`)
 #[must_use]
 pub fn registrable_domain(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
-    let is_ip = host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[');
+    let host = host.trim().trim_end_matches('.');
 
-    if is_ip || labels.len() <= 2 {
-        return host;
+    match url::Host::parse(host) {
+        Ok(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_owned();
+
+            psl::domain_str(&domain).map_or_else(|| domain.clone(), str::to_owned)
+        }
+        Ok(ip) => ip.to_string(),
+        Err(_) => host.to_ascii_lowercase(),
     }
-
-    let suffix = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let keep = if TWO_PART_SUFFIXES.contains(&suffix.as_str()) {
-        3
-    } else {
-        2
-    };
-
-    labels[labels.len() - keep..].join(".")
 }
 
 /// The label just left of the public suffix: `app.example.co.uk` gives `example`
 fn registrable_label(domain: &str) -> String {
-    let labels: Vec<&str> = domain
-        .trim_end_matches('.')
+    let registrable = registrable_domain(domain);
+
+    registrable
         .split('.')
+        .next()
         .filter(|label| !label.is_empty())
-        .collect();
-
-    let suffix_len = match labels.as_slice() {
-        [.., second, last] if labels.len() > 2 => {
-            let suffix = format!("{second}.{last}").to_ascii_lowercase();
-            if TWO_PART_SUFFIXES.contains(&suffix.as_str()) {
-                2
-            } else {
-                1
-            }
-        }
-        [_, _] => 1,
-        _ => 0,
-    };
-
-    labels
-        .len()
-        .checked_sub(suffix_len + 1)
-        .and_then(|index| labels.get(index))
-        .map_or_else(|| domain.to_owned(), |label| (*label).to_ascii_lowercase())
+        .map_or_else(|| domain.to_owned(), str::to_owned)
 }
 
 #[cfg(test)]
@@ -629,5 +607,36 @@ mod tests {
         assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
         assert_eq!(registrable_domain("localhost"), "localhost");
         assert_eq!(registrable_domain("[::1]"), "[::1]");
+        assert_eq!(registrable_domain("EXAMPLE.com."), "example.com");
+        assert_eq!(registrable_domain("a.b.example.com.cn"), "example.com.cn");
+        assert_eq!(registrable_domain("a.b.example.com"), "example.com");
+        assert_eq!(registrable_domain("shop.example.org.uk"), "example.org.uk");
+        // The IDN host converts to punycode before the list lookup
+        assert_eq!(
+            registrable_domain("www.b\u{fc}cher.example"),
+            "xn--bcher-kva.example"
+        );
+        assert_eq!(registrable_domain("a.b\u{fc}cher.de"), "xn--bcher-kva.de");
+    }
+
+    #[test]
+    fn private_suffix_tenants_are_separate_sites() {
+        for suffix in ["github.io", "vercel.app", "pages.dev", "herokuapp.com"] {
+            let a = registrable_domain(&format!("a.{suffix}"));
+            let b = registrable_domain(&format!("b.{suffix}"));
+
+            assert_eq!(a, format!("a.{suffix}"));
+            assert_ne!(a, b, "{suffix}");
+            assert_eq!(registrable_domain(&format!("www.a.{suffix}")), a);
+        }
+
+        // A bare public suffix is its own host
+        assert_eq!(registrable_domain("github.io"), "github.io");
+        assert_eq!(registrable_domain("co.uk"), "co.uk");
+    }
+
+    #[test]
+    fn display_name_of_private_suffix_tenant_is_the_tenant() {
+        assert_eq!(web("https://acme.github.io/docs").display_name(), "acme");
     }
 }
