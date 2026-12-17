@@ -5,16 +5,29 @@
 //! container on the internal network that sees only a copy of the spec sections (read-only) and
 //! the build folder. Everything goes through the `docker` CLI so Podman's docker shim works too
 //!
+//! The builder runs model-generated commands, so it is treated as hostile: read-only root file
+//! system with a `/tmp` tmpfs (tool homes live there, so a [`Sandbox::exec`] timeout, which
+//! recreates the container, also clears them), no capabilities, no new privileges, memory, swap,
+//! CPU and PID limits, the host user, and DNS pointed at nothing so names resolve only through the
+//! proxy. Images and registries are checked against the stack tables before anything starts
+//!
+//! The proxy image is built once from a pinned Alpine release and tinyproxy version
+//! ([`PROXY_IMAGE`]); bump [`ALPINE_BASE`] and [`TINYPROXY_VERSION`] together when updating the pin
+//! (`apk policy tinyproxy` inside the Alpine image lists the available versions)
+//!
+//! Accepted risk: the registries are reachable, so the original project can be fetched if it is
+//! published as a package. The Audit stage checks the rebuilt project's dependencies for that
+//!
 //! The CLI should install a Ctrl-C handler that calls [`Sandbox::teardown`], since a signal skips
 //! destructors. [`Drop`] is a best-effort backstop that removes the containers and the network
-//! synchronously
+//! synchronously, each `docker` call under a deadline
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt as _;
@@ -27,22 +40,36 @@ use crate::{Error, Result};
 /// Longest stdout or stderr one [`Sandbox::exec`] returns, in bytes
 pub const OUTPUT_LIMIT: usize = 64 * 1024;
 
+/// Alpine release the proxy image is built on (pinned)
+pub const ALPINE_BASE: &str = "alpine:3.25";
+/// tinyproxy package version installed in the proxy image (pinned, matches [`ALPINE_BASE`])
+pub const TINYPROXY_VERSION: &str = "1.11.3-r0";
+/// Local tag of the proxy image, built on first use and reused afterwards
+pub const PROXY_IMAGE: &str = "can-opener/tinyproxy:1.11.3-r0";
+
 const PROXY_PORT: u16 = 8888;
 const MISSING_DOCKER: &str =
     "Docker (or Podman with the docker shim) is required for the build stage";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
+const DROP_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const EXEC_GRACE: Duration = Duration::from_secs(3);
 const LONGEST_ID: usize = 40;
-
-static EXEC_COUNTER: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_WORK_CAP: u64 = 5 * 1024 * 1024 * 1024;
+const LISTED_UNSAFE: usize = 5;
 
 /// Tunables for a sandbox
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxOptions {
-    /// Memory limit of the builder container, as `docker run --memory` takes it (default `4g`)
+    /// Memory limit of the builder container, as `docker run --memory` takes it (default `4g`);
+    /// swap is capped to the same value
     pub memory: String,
-    /// Image the proxy container runs (default `alpine:3`; tinyproxy is installed at start)
+    /// CPUs the builder may use, as `docker run --cpus` takes it (default `4`)
+    pub cpus: String,
+    /// Largest the build folder may grow, in bytes, checked after every exec (default 5 GB)
+    pub max_work_bytes: u64,
+    /// Image the proxy container runs (default [`PROXY_IMAGE`], built locally when missing)
     pub proxy_image: String,
     /// How long to wait for the proxy to accept connections
     pub ready_timeout: Duration,
@@ -52,7 +79,9 @@ impl Default for SandboxOptions {
     fn default() -> Self {
         Self {
             memory: "4g".to_owned(),
-            proxy_image: "alpine:3".to_owned(),
+            cpus: "4".to_owned(),
+            max_work_bytes: DEFAULT_WORK_CAP,
+            proxy_image: PROXY_IMAGE.to_owned(),
             ready_timeout: READY_TIMEOUT,
         }
     }
@@ -69,6 +98,12 @@ pub struct ExecResult {
     pub exit_code: i32,
     /// Whether the command hit the timeout and was killed
     pub timed_out: bool,
+    /// Symlinks and multiply linked files now in the build folder; host-side readers must run
+    /// [`Sandbox::scan_build_dir`] (or skip such entries) before reading it. Build tools create
+    /// both legitimately, so this reports rather than fails the exec
+    pub unsafe_entries: usize,
+    /// Size of the build folder after the command, in bytes
+    pub work_bytes: u64,
 }
 
 /// A running sandbox: internal network, proxy, and builder container
@@ -77,6 +112,10 @@ pub struct Sandbox {
     run_id: String,
     torn_down: AtomicBool,
     dirs: Mutex<Option<(tempfile::TempDir, tempfile::TempDir)>>,
+    builder_args: Vec<String>,
+    build_dir: PathBuf,
+    max_work_bytes: u64,
+    exec_lock: tokio::sync::Mutex<()>,
 }
 
 impl Sandbox {
@@ -109,9 +148,23 @@ impl Sandbox {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Config`] when Docker is missing or an input is malformed, and
-    /// [`Error::Sandbox`] when a container or the network cannot be set up
+    /// Returns [`Error::Config`] when Docker is missing, the stack names an unknown image or
+    /// registry, or an input is malformed, and [`Error::Sandbox`] when a container or the network
+    /// cannot be set up or the host user cannot be determined
     pub async fn start_with(
+        run_id: &str,
+        stack: &ResolvedStack,
+        spec_dir: &Path,
+        build_dir: &Path,
+        options: &SandboxOptions,
+    ) -> Result<Self> {
+        stack.validate()?;
+
+        Self::launch(run_id, stack, spec_dir, build_dir, options).await
+    }
+
+    /// Everything after the stack gate; tests use it to run images outside the stack tables
+    async fn launch(
         run_id: &str,
         stack: &ResolvedStack,
         spec_dir: &Path,
@@ -120,9 +173,20 @@ impl Sandbox {
     ) -> Result<Self> {
         validate_run_id(run_id)?;
         validate_memory(&options.memory)?;
+        validate_cpus(&options.cpus)?;
 
         let podman = docker_is_podman().await?;
         let build_dir = std::fs::canonicalize(build_dir)?;
+        let user = if podman {
+            None
+        } else {
+            Some(host_user(&build_dir).ok_or_else(|| {
+                Error::Sandbox(
+                    "cannot determine the host user of the build folder; refusing to run the builder as root"
+                        .to_owned(),
+                )
+            })?)
+        };
         let spec_copy = tempfile::Builder::new()
             .prefix("canopener-spec-")
             .tempdir()?;
@@ -135,23 +199,26 @@ impl Sandbox {
         Spec::export_sections(spec_dir, spec_copy.path())?;
         open_up_files(spec_copy.path())?;
 
+        let builder_args = builder_run_args(
+            run_id,
+            stack,
+            spec_copy.path(),
+            &build_dir,
+            options,
+            user.as_deref(),
+        )?;
+        let cfg_path = cfg.path().to_path_buf();
         let sandbox = Self {
             run_id: run_id.to_owned(),
             torn_down: AtomicBool::new(false),
-            dirs: Mutex::new(None),
+            dirs: Mutex::new(Some((spec_copy, cfg))),
+            builder_args,
+            build_dir,
+            max_work_bytes: options.max_work_bytes,
+            exec_lock: tokio::sync::Mutex::new(()),
         };
-        let spec_path = spec_copy.path().to_path_buf();
-        let cfg_path = cfg.path().to_path_buf();
 
-        *sandbox
-            .dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((spec_copy, cfg));
-
-        if let Err(err) = sandbox
-            .bring_up(stack, &spec_path, &cfg_path, &build_dir, options, podman)
-            .await
-        {
+        if let Err(err) = sandbox.bring_up(stack, &cfg_path, options).await {
             let _ = sandbox.teardown().await;
 
             return Err(err);
@@ -163,17 +230,15 @@ impl Sandbox {
     async fn bring_up(
         &self,
         stack: &ResolvedStack,
-        spec_path: &Path,
         cfg_path: &Path,
-        build_dir: &Path,
         options: &SandboxOptions,
-        podman: bool,
     ) -> Result<()> {
         let id = &self.run_id;
 
         // A crashed earlier attempt may have left containers behind
         Self::cleanup_stale(id).await?;
 
+        ensure_proxy_image(&options.proxy_image).await?;
         docker_ok(&network_create_args(id), CONTROL_TIMEOUT).await?;
 
         let subnet = docker(&network_subnet_args(id), CONTROL_TIMEOUT)
@@ -194,34 +259,31 @@ impl Sandbox {
         open_up_files(cfg_path)?;
 
         docker_ok(
-            &proxy_run_args(id, cfg_path, &options.proxy_image),
+            &proxy_run_args(id, cfg_path, &options.proxy_image)?,
             PULL_TIMEOUT,
         )
         .await?;
         docker_ok(&network_connect_args(id), CONTROL_TIMEOUT).await?;
         self.wait_for_proxy(options.ready_timeout).await?;
-
-        let user = if podman { None } else { host_user(build_dir) };
-
-        docker_ok(
-            &builder_run_args(id, stack, spec_path, build_dir, options, user.as_deref()),
-            PULL_TIMEOUT,
-        )
-        .await?;
+        docker_ok(&self.builder_args, PULL_TIMEOUT).await?;
 
         Ok(())
     }
 
     async fn wait_for_proxy(&self, timeout: Duration) -> Result<()> {
         let started = Instant::now();
-        let args = proxy_probe_args(&self.run_id);
+        let probe = proxy_probe_args(&self.run_id);
+        let state = proxy_state_args(&self.run_id);
 
         loop {
-            if docker(&args, CONTROL_TIMEOUT).await?.success {
+            let running = docker(&state, CONTROL_TIMEOUT).await?;
+            let exited = !running.success || running.stdout.trim() != "true";
+
+            if !exited && docker(&probe, CONTROL_TIMEOUT).await?.success {
                 return Ok(());
             }
 
-            if started.elapsed() > timeout {
+            if exited || started.elapsed() > timeout {
                 let logs = docker(
                     &[
                         "logs".to_owned(),
@@ -234,34 +296,40 @@ impl Sandbox {
                 .await
                 .map(|out| format!("{}{}", out.stdout, out.stderr))
                 .unwrap_or_default();
+                let what = if exited {
+                    "the registry proxy exited"
+                } else {
+                    "the registry proxy did not start in time"
+                };
 
-                return Err(Error::Sandbox(format!(
-                    "the registry proxy did not start in time: {}",
-                    logs.trim()
-                )));
+                return Err(Error::Sandbox(format!("{what}: {}", logs.trim())));
             }
 
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
-    /// Run `cmd` in the builder with `sh -lc`, killing it after `timeout`
+    /// Run `cmd` in the builder under `sh -c`, killing it after `timeout`
+    ///
+    /// The command runs as `timeout -s KILL <secs> sh -c <cmd>` when the image has `timeout`. On a
+    /// timeout (that one, or the host-side deadline a few seconds later) the builder is killed,
+    /// removed and recreated with the same arguments, so nothing the command started survives,
+    /// whatever it did to its environment or process group. The recreated builder has a fresh
+    /// `/tmp`; the build folder is untouched. Commands run one at a time
     ///
     /// Output beyond [`OUTPUT_LIMIT`] per stream keeps its head and tail with a marker between.
-    /// On a timeout the command and its children are killed on a best-effort basis (matched by an
-    /// environment tag, so other concurrent commands are left alone)
+    /// After the command, the build folder is measured and scanned (see [`ExecResult`])
     ///
     /// # Errors
     ///
-    /// Returns an error when the `docker` client cannot be run
+    /// Returns an error when the `docker` client cannot be run, the builder cannot be recreated
+    /// after a timeout, or the build folder grew past the size cap
     pub async fn exec(&self, cmd: &str, timeout: Duration) -> Result<ExecResult> {
-        let token = format!(
-            "{}-{}",
-            std::process::id(),
-            EXEC_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
+        let _turn = self.exec_lock.lock().await;
+        let secs = timeout.as_secs().max(1);
+        let started = Instant::now();
         let mut child = Command::new("docker")
-            .args(exec_args(&self.run_id, &token, cmd))
+            .args(exec_args(&self.run_id, secs, cmd))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -271,40 +339,96 @@ impl Sandbox {
         let stdout = tokio::spawn(capture(child.stdout.take()));
         let stderr = tokio::spawn(capture(child.stderr.take()));
 
-        let (exit_code, timed_out) =
-            if let Ok(status) = tokio::time::timeout(timeout, child.wait()).await {
-                (status?.code().unwrap_or(-1), false)
-            } else {
-                let _ = child.start_kill();
-                let _ = docker(&kill_exec_args(&self.run_id, &token), CONTROL_TIMEOUT).await;
-                let _ = child.wait().await;
+        let waited =
+            tokio::time::timeout(Duration::from_secs(secs) + EXEC_GRACE, child.wait()).await;
+        let (code, host_timed_out) = if let Ok(status) = waited {
+            (status?.code().unwrap_or(-1), false)
+        } else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
 
-                (-1, true)
-            };
+            (-1, true)
+        };
+        let timed_out =
+            host_timed_out || (code == 137 && started.elapsed() >= Duration::from_secs(secs));
+
+        if timed_out {
+            self.reset_builder().await?;
+        }
+
+        let stdout = stdout.await.unwrap_or_default();
+        let stderr = stderr.await.unwrap_or_default();
+        let scan = scan_dir(&self.build_dir).await?;
+
+        if scan.bytes > self.max_work_bytes {
+            return Err(Error::Sandbox(format!(
+                "the build folder grew to {} bytes, over the {} byte limit",
+                scan.bytes, self.max_work_bytes
+            )));
+        }
 
         Ok(ExecResult {
-            stdout: stdout.await.unwrap_or_default(),
-            stderr: stderr.await.unwrap_or_default(),
-            exit_code,
+            stdout,
+            stderr,
+            exit_code: if timed_out { -1 } else { code },
             timed_out,
+            unsafe_entries: scan.unsafe_entries,
+            work_bytes: scan.bytes,
         })
     }
 
+    /// Kill and remove the builder, then start a fresh one with the original arguments
+    async fn reset_builder(&self) -> Result<()> {
+        let name = build_name(&self.run_id);
+
+        let _ = docker(&strings(&["kill", &name]), CONTROL_TIMEOUT).await;
+        let _ = docker(&strings(&["rm", "-f", &name]), CONTROL_TIMEOUT).await;
+
+        docker_ok(&self.builder_args, PULL_TIMEOUT).await.map(drop)
+    }
+
+    /// Reject symlinks and multiply linked files anywhere under `path`
+    ///
+    /// Host-side stages read the build folder, which the builder fully controls. A symlink there
+    /// could point at a host file, and a hard link shares an inode with one outside the folder, so
+    /// readers call this first (nothing is followed; entries are checked with `symlink_metadata`)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sandbox`] naming the first offenders, or an I/O error
+    pub fn scan_build_dir(path: &Path) -> Result<()> {
+        let scan = scan_dir_blocking(path)?;
+
+        if scan.unsafe_entries == 0 {
+            Ok(())
+        } else {
+            Err(Error::Sandbox(format!(
+                "the build folder holds {} symlink or hard-linked entries, for example {}",
+                scan.unsafe_entries,
+                scan.examples.join(", ")
+            )))
+        }
+    }
+
     /// Remove the containers, the network, and the temp folders; safe to call again
+    ///
+    /// The sandbox counts as torn down only once cleanup succeeded, so [`Drop`] retries a failed
+    /// one
     ///
     /// # Errors
     ///
     /// Returns [`Error::Sandbox`] when Docker refuses a removal for a reason other than the
     /// resource being gone already; everything is still attempted
     pub async fn teardown(&self) -> Result<()> {
-        self.torn_down.store(true, Ordering::SeqCst);
-
         let result = Self::cleanup_stale(&self.run_id).await;
 
-        self.dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        if result.is_ok() {
+            self.torn_down.store(true, Ordering::SeqCst);
+            self.dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
 
         result
     }
@@ -341,12 +465,34 @@ impl Drop for Sandbox {
         }
 
         for args in removal_args(&self.run_id) {
-            let _ = std::process::Command::new("docker")
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            run_with_deadline(&args, DROP_CALL_TIMEOUT);
+        }
+    }
+}
+
+/// Run `docker args` synchronously, killing it when it outlives `deadline`
+fn run_with_deadline(args: &[String], deadline: Duration) {
+    let Ok(mut child) = std::process::Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let started = Instant::now();
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if started.elapsed() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -369,10 +515,13 @@ fn validate_run_id(id: &str) -> Result<()> {
     }
 }
 
+/// Digits with an optional `k`, `m` or `g` suffix, and not zero
 fn validate_memory(memory: &str) -> Result<()> {
-    let valid = !memory.is_empty()
-        && memory.len() <= 12
-        && memory.bytes().all(|b| b.is_ascii_alphanumeric());
+    let digits = memory.strip_suffix(['k', 'm', 'g']).unwrap_or(memory);
+    let valid = memory.len() <= 12
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u64>().is_ok_and(|value| value > 0);
 
     if valid {
         Ok(())
@@ -381,6 +530,36 @@ fn validate_memory(memory: &str) -> Result<()> {
             "invalid sandbox memory limit {memory:?}"
         )))
     }
+}
+
+/// A positive number such as `4` or `1.5`
+fn validate_cpus(cpus: &str) -> Result<()> {
+    let (whole, fraction) = cpus.split_once('.').unwrap_or((cpus, "0"));
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let valid = cpus.len() <= 8
+        && numeric(whole)
+        && numeric(fraction)
+        && cpus.bytes().any(|b| (b'1'..=b'9').contains(&b));
+
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Config(format!("invalid sandbox cpu limit {cpus:?}")))
+    }
+}
+
+/// A host path that goes into a `--mount` value must not break out of its comma-separated syntax
+fn validate_mount_path(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .filter(|text| {
+            !text
+                .chars()
+                .any(|ch| ch.is_control() || ch == ',' || ch == '"')
+        })
+        .ok_or_else(|| Error::Config(format!("unusable sandbox mount path {}", path.display())))?;
+
+    Ok(text.to_owned())
 }
 
 fn network_name(id: &str) -> String {
@@ -417,21 +596,54 @@ fn network_connect_args(id: &str) -> Vec<String> {
     strings(&["network", "connect", &network_name(id), &proxy_name(id)])
 }
 
-fn proxy_run_args(id: &str, cfg_dir: &Path, image: &str) -> Vec<String> {
-    strings(&[
+fn reject_option_like(image: &str) -> Result<()> {
+    if image.is_empty() || image.starts_with('-') || image.chars().any(char::is_whitespace) {
+        Err(Error::Config(format!("invalid image name {image:?}")))
+    } else {
+        Ok(())
+    }
+}
+
+/// The proxy keeps only the capabilities tinyproxy needs to drop to `nobody`
+fn proxy_run_args(id: &str, cfg_dir: &Path, image: &str) -> Result<Vec<String>> {
+    reject_option_like(image)?;
+
+    let mount = format!(
+        "type=bind,src={},dst=/cfg,readonly",
+        validate_mount_path(cfg_dir)?
+    );
+
+    Ok(strings(&[
         "run",
         "-d",
         "--name",
         &proxy_name(id),
         "--network",
         "bridge",
-        "-v",
-        &format!("{}:/cfg:ro", cfg_dir.display()),
+        "--mount",
+        &mount,
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,size=16m",
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "SETUID",
+        "--cap-add",
+        "SETGID",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "128",
+        "--memory",
+        "256m",
+        "--",
         image,
-        "sh",
+        "tinyproxy",
+        "-d",
         "-c",
-        "apk add --no-cache tinyproxy && exec tinyproxy -d -c /cfg/tinyproxy.conf",
-    ])
+        "/cfg/tinyproxy.conf",
+    ]))
 }
 
 fn proxy_probe_args(id: &str) -> Vec<String> {
@@ -444,6 +656,46 @@ fn proxy_probe_args(id: &str) -> Vec<String> {
     ])
 }
 
+fn proxy_state_args(id: &str) -> Vec<String> {
+    strings(&["inspect", "-f", "{{.State.Running}}", &proxy_name(id)])
+}
+
+/// Dockerfile of the proxy image
+fn proxy_dockerfile() -> String {
+    format!("FROM {ALPINE_BASE}\nRUN apk add --no-cache tinyproxy={TINYPROXY_VERSION}\n")
+}
+
+/// Build the proxy image once; later starts reuse it
+async fn ensure_proxy_image(image: &str) -> Result<()> {
+    let present = docker(&strings(&["image", "inspect", image]), CONTROL_TIMEOUT)
+        .await?
+        .success;
+
+    if present || image != PROXY_IMAGE {
+        return Ok(());
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("canopener-proxyimg-")
+        .tempdir()?;
+
+    std::fs::write(dir.path().join("Dockerfile"), proxy_dockerfile())?;
+
+    let context = dir.path().to_string_lossy().into_owned();
+
+    docker_ok(
+        &[
+            "build".to_owned(),
+            "-t".to_owned(),
+            image.to_owned(),
+            context,
+        ],
+        PULL_TIMEOUT,
+    )
+    .await
+    .map(drop)
+}
+
 fn builder_run_args(
     id: &str,
     stack: &ResolvedStack,
@@ -451,15 +703,21 @@ fn builder_run_args(
     build_dir: &Path,
     options: &SandboxOptions,
     user: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
+    reject_option_like(&stack.image)?;
+
     let proxy = format!("http://{}:{PROXY_PORT}", proxy_name(id));
     let mut args = strings(&[
         "run",
         "-d",
+        "--init",
         "--name",
         &build_name(id),
         "--network",
         &network_name(id),
+        // Names resolve through the network's own resolver; nothing outside is a nameserver
+        "--dns",
+        "127.0.0.1",
     ]);
 
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
@@ -467,11 +725,12 @@ fn builder_run_args(
         args.push(format!("{key}={proxy}"));
     }
 
-    // A non-root user cannot write the image's default tool homes, so point them at /tmp
+    // The root file system is read-only, so every tool home points at the /tmp tmpfs
     for setting in [
         "NO_PROXY=localhost,127.0.0.1",
         "no_proxy=localhost,127.0.0.1",
         "HOME=/tmp",
+        "XDG_CACHE_HOME=/tmp/cache",
         "CARGO_HOME=/tmp/cargo",
         "GOPATH=/tmp/go",
         "GOCACHE=/tmp/go-cache",
@@ -481,12 +740,21 @@ fn builder_run_args(
     }
 
     args.extend([
-        "-v".to_owned(),
-        format!("{}:/spec:ro", spec_dir.display()),
-        "-v".to_owned(),
-        format!("{}:/work", build_dir.display()),
+        "--mount".to_owned(),
+        format!(
+            "type=bind,src={},dst=/spec,readonly",
+            validate_mount_path(spec_dir)?
+        ),
+        "--mount".to_owned(),
+        format!(
+            "type=bind,src={},dst=/work",
+            validate_mount_path(build_dir)?
+        ),
         "-w".to_owned(),
         "/work".to_owned(),
+        "--read-only".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp:rw,exec,size=2g".to_owned(),
         "--cap-drop".to_owned(),
         "ALL".to_owned(),
         "--security-opt".to_owned(),
@@ -495,6 +763,10 @@ fn builder_run_args(
         "1024".to_owned(),
         "--memory".to_owned(),
         options.memory.clone(),
+        "--memory-swap".to_owned(),
+        options.memory.clone(),
+        "--cpus".to_owned(),
+        options.cpus.clone(),
     ]);
 
     if let Some(user) = user {
@@ -503,35 +775,24 @@ fn builder_run_args(
     }
 
     args.extend([
+        "--".to_owned(),
         stack.image.clone(),
         "sleep".to_owned(),
         "infinity".to_owned(),
     ]);
 
-    args
+    Ok(args)
 }
 
-fn exec_args(id: &str, token: &str, cmd: &str) -> Vec<String> {
-    strings(&[
-        "exec",
-        "-e",
-        &format!("CANOPENER_EXEC={token}"),
-        &build_name(id),
-        "sh",
-        "-lc",
-        cmd,
-    ])
-}
-
-/// Kill every process of the builder that carries the exec tag in its environment
-fn kill_exec_args(id: &str, token: &str) -> Vec<String> {
+/// `sh -c` rather than a login shell: `/etc/profile` resets `PATH` on Debian images and would hide
+/// the toolchains. The command rides in `$0`, so it never needs quoting
+fn exec_args(id: &str, secs: u64, cmd: &str) -> Vec<String> {
     let script = format!(
-        "for p in /proc/[0-9]*; do \
-         if tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null | grep -qx 'CANOPENER_EXEC={token}'; then \
-         kill -9 \"${{p#/proc/}}\" 2>/dev/null; fi; done"
+        "if command -v timeout >/dev/null 2>&1; then exec timeout -s KILL {secs} sh -c \"$0\"; \
+         else exec sh -c \"$0\"; fi"
     );
 
-    strings(&["exec", &build_name(id), "sh", "-c", &script])
+    strings(&["exec", &build_name(id), "sh", "-c", &script, cmd])
 }
 
 fn removal_args(id: &str) -> [Vec<String>; 3] {
@@ -542,7 +803,11 @@ fn removal_args(id: &str) -> [Vec<String>; 3] {
     ]
 }
 
-/// Tinyproxy filter lines: one anchored, regex-escaped exact-host pattern per host
+/// Pattern that matches no URL, so an empty list denies everything
+const NEVER: &str = "a^b";
+
+/// Tinyproxy filter lines: one anchored, regex-escaped pattern per host, matched against the
+/// whole URL (`http://host:port/path`, or `host:port` for a tunnel) so only ports 80 and 443 pass
 fn whitelist_file(hosts: &[String]) -> Result<String> {
     let mut out = String::new();
 
@@ -556,15 +821,20 @@ fn whitelist_file(hosts: &[String]) -> Result<String> {
             return Err(Error::Config(format!("invalid registry host {host:?}")));
         }
 
-        out.push('^');
+        out.push_str("^(https?://)?");
         out.push_str(&host.replace('.', "\\."));
-        out.push_str("$\n");
+        out.push_str("(:(80|443))?(/.*)?$\n");
+    }
+
+    if out.is_empty() {
+        out.push_str(NEVER);
+        out.push('\n');
     }
 
     Ok(out)
 }
 
-/// Tinyproxy 1.11 config: whitelist-only filtering, HTTPS tunnels to port 443 only
+/// Tinyproxy 1.11 config: whitelist-only filtering on the URL, HTTPS tunnels to port 443 only
 fn tinyproxy_conf(subnet: Option<&str>) -> String {
     let mut conf =
         format!("User nobody\nGroup nobody\nPort {PROXY_PORT}\nListen 0.0.0.0\nTimeout 600\n");
@@ -574,11 +844,77 @@ fn tinyproxy_conf(subnet: Option<&str>) -> String {
     }
 
     conf.push_str(
-        "FilterDefaultDeny Yes\nFilter \"/cfg/whitelist\"\nFilterType ere\nFilterCaseSensitive No\n\
-         ConnectPort 443\nLogLevel Info\n",
+        "FilterDefaultDeny Yes\nFilter \"/cfg/whitelist\"\nFilterURLs Yes\nFilterType ere\n\
+         FilterCaseSensitive No\nConnectPort 443\nLogLevel Info\n",
     );
 
     conf
+}
+
+#[derive(Debug, Default)]
+struct DirScan {
+    bytes: u64,
+    unsafe_entries: usize,
+    examples: Vec<String>,
+}
+
+async fn scan_dir(path: &Path) -> Result<DirScan> {
+    let path = path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || scan_dir_blocking(&path))
+        .await
+        .map_err(|err| Error::Sandbox(format!("build folder scan failed: {err}")))?
+}
+
+/// Total size of regular files under `path`, plus the symlinks and hard-linked files in it
+fn scan_dir_blocking(path: &Path) -> Result<DirScan> {
+    let mut scan = DirScan::default();
+    let mut pending = vec![path.to_path_buf()];
+
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            let kind = meta.file_type();
+
+            let linked = kind.is_symlink() || (kind.is_file() && hard_links(&meta) > 1);
+
+            if linked {
+                scan.unsafe_entries += 1;
+
+                if scan.examples.len() < LISTED_UNSAFE {
+                    scan.examples.push(
+                        entry
+                            .path()
+                            .strip_prefix(path)
+                            .unwrap_or(&entry.path())
+                            .display()
+                            .to_string(),
+                    );
+                }
+            }
+
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                scan.bytes += meta.len();
+            }
+        }
+    }
+
+    Ok(scan)
+}
+
+#[cfg(unix)]
+fn hard_links(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+
+    meta.nlink()
+}
+
+#[cfg(not(unix))]
+fn hard_links(_meta: &std::fs::Metadata) -> u64 {
+    1
 }
 
 /// Keep the head and the tail of a stream, dropping the middle once it outgrows the limit
@@ -756,9 +1092,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Capture, OUTPUT_LIMIT, Sandbox, SandboxOptions, build_name, builder_run_args, exec_args,
-        network_create_args, network_name, proxy_name, proxy_run_args, removal_args,
-        tinyproxy_conf, validate_run_id, whitelist_file,
+        ALPINE_BASE, Capture, OUTPUT_LIMIT, PROXY_IMAGE, Sandbox, SandboxOptions,
+        TINYPROXY_VERSION, build_name, builder_run_args, exec_args, network_create_args,
+        network_name, proxy_dockerfile, proxy_name, proxy_run_args, removal_args, tinyproxy_conf,
+        validate_cpus, validate_memory, validate_run_id, whitelist_file,
     };
     use crate::Error;
     use crate::stages::stacks::ResolvedStack;
@@ -807,86 +1144,160 @@ mod tests {
         );
     }
 
-    #[test]
-    fn builder_args_are_locked_down() {
-        let args = builder_run_args(
+    fn builder(user: Option<&str>, options: &SandboxOptions) -> Vec<String> {
+        builder_run_args(
             "r1",
             &stack("rust:1", &[]),
             Path::new("/tmp/spec"),
             Path::new("/home/me/build"),
-            &SandboxOptions::default(),
-            Some("1000:1000"),
-        );
+            options,
+            user,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn builder_args_are_locked_down() {
+        let args = builder(Some("1000:1000"), &SandboxOptions::default());
         let joined = args.join(" ");
 
         for expected in [
+            "--init",
             "--network canopener-r1",
+            "--dns 127.0.0.1",
             "-e HTTPS_PROXY=http://canopener-proxy-r1:8888",
             "-e http_proxy=http://canopener-proxy-r1:8888",
             "-e NO_PROXY=localhost,127.0.0.1",
-            "-v /tmp/spec:/spec:ro",
-            "-v /home/me/build:/work",
+            "--mount type=bind,src=/tmp/spec,dst=/spec,readonly",
+            "--mount type=bind,src=/home/me/build,dst=/work",
             "-w /work",
+            "--read-only",
+            "--tmpfs /tmp:rw,exec,size=2g",
             "--cap-drop ALL",
             "--security-opt no-new-privileges",
             "--pids-limit 1024",
             "--memory 4g",
+            "--memory-swap 4g",
+            "--cpus 4",
             "--user 1000:1000",
         ] {
             assert!(joined.contains(expected), "{expected}: {joined}");
         }
 
-        assert!(joined.ends_with("rust:1 sleep infinity"));
-        assert_eq!(args.iter().filter(|arg| *arg == "-v").count(), 2);
+        assert!(joined.ends_with("-- rust:1 sleep infinity"));
+        assert!(!args.contains(&"-v".to_owned()));
         assert!(!joined.contains("--privileged"));
 
-        let podman = builder_run_args(
-            "r1",
-            &stack("rust:1", &[]),
-            Path::new("/tmp/spec"),
-            Path::new("/b"),
+        let podman = builder(
+            None,
             &SandboxOptions {
                 memory: "2g".to_owned(),
                 ..SandboxOptions::default()
             },
-            None,
         );
 
         assert!(!podman.contains(&"--user".to_owned()));
-        assert!(podman.join(" ").contains("--memory 2g"));
+        assert!(podman.join(" ").contains("--memory 2g --memory-swap 2g"));
     }
 
     #[test]
-    fn proxy_args_mount_only_the_config() {
-        let args = proxy_run_args("r1", Path::new("/tmp/cfg"), "alpine:3");
+    fn hostile_builder_inputs_are_refused() {
+        let options = SandboxOptions::default();
+
+        for image in ["--privileged", "-v", "", "a b"] {
+            assert!(
+                builder_run_args(
+                    "r1",
+                    &stack(image, &[]),
+                    Path::new("/s"),
+                    Path::new("/b"),
+                    &options,
+                    None
+                )
+                .is_err(),
+                "{image:?}"
+            );
+        }
+
+        for path in ["/b,dst=/etc", "/b\"x", "/b\nx"] {
+            assert!(
+                builder_run_args(
+                    "r1",
+                    &stack("rust:1", &[]),
+                    Path::new("/s"),
+                    Path::new(path),
+                    &options,
+                    None
+                )
+                .is_err(),
+                "{path:?}"
+            );
+        }
+
+        assert!(proxy_run_args("r1", Path::new("/c"), "-x").is_err());
+    }
+
+    #[test]
+    fn limits_are_validated() {
+        for good in ["4g", "512m", "100k", "1024"] {
+            assert!(validate_memory(good).is_ok(), "{good}");
+        }
+
+        for bad in [
+            "",
+            "g",
+            "0",
+            "0g",
+            "4gb",
+            "-1",
+            "4 g",
+            "1e9",
+            "99999999999999999999g",
+        ] {
+            assert!(validate_memory(bad).is_err(), "{bad}");
+        }
+
+        for good in ["4", "0.5", "1.25"] {
+            assert!(validate_cpus(good).is_ok(), "{good}");
+        }
+
+        for bad in ["", "0", "0.0", ".5", "4.", "-1", "1,5", "a"] {
+            assert!(validate_cpus(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn proxy_args_drop_everything_but_the_identity_change() {
+        let args = proxy_run_args("r1", Path::new("/tmp/cfg"), PROXY_IMAGE).unwrap();
         let joined = args.join(" ");
 
         assert!(joined.contains("--network bridge"));
-        assert!(joined.contains("-v /tmp/cfg:/cfg:ro"));
+        assert!(joined.contains("--mount type=bind,src=/tmp/cfg,dst=/cfg,readonly"));
+        assert!(joined.contains("--cap-drop ALL --cap-add SETUID --cap-add SETGID"));
+        assert!(joined.contains("--security-opt no-new-privileges"));
+        assert!(joined.contains("--read-only"));
         assert!(
-            joined.contains(
-                "apk add --no-cache tinyproxy && exec tinyproxy -d -c /cfg/tinyproxy.conf"
-            )
+            joined
+                .ends_with("-- can-opener/tinyproxy:1.11.3-r0 tinyproxy -d -c /cfg/tinyproxy.conf")
         );
-        assert_eq!(args.iter().filter(|arg| *arg == "-v").count(), 1);
+        assert!(!joined.contains("apk"));
     }
 
     #[test]
-    fn exec_runs_through_a_login_shell_with_a_tag() {
-        let args = exec_args("r1", "7-1", "echo hi && ls");
+    fn proxy_image_pin_is_consistent() {
+        assert!(PROXY_IMAGE.ends_with(TINYPROXY_VERSION));
+        assert!(proxy_dockerfile().contains(&format!("FROM {ALPINE_BASE}")));
+        assert!(proxy_dockerfile().contains(&format!("tinyproxy={TINYPROXY_VERSION}")));
+    }
 
-        assert_eq!(
-            args,
-            [
-                "exec",
-                "-e",
-                "CANOPENER_EXEC=7-1",
-                "canopener-build-r1",
-                "sh",
-                "-lc",
-                "echo hi && ls"
-            ]
-        );
+    #[test]
+    fn exec_runs_under_sh_c_with_a_kill_timeout() {
+        let args = exec_args("r1", 30, "echo hi && ls");
+
+        assert_eq!(&args[..4], ["exec", "canopener-build-r1", "sh", "-c"]);
+        assert!(args[4].contains("exec timeout -s KILL 30 sh -c \"$0\""));
+        assert!(!args.contains(&"-lc".to_owned()));
+        assert_eq!(args[5], "echo hi && ls");
     }
 
     #[test]
@@ -899,13 +1310,16 @@ mod tests {
     }
 
     #[test]
-    fn whitelist_lines_are_anchored_and_escaped() {
+    fn whitelist_lines_are_anchored_escaped_and_port_limited() {
         let hosts = vec!["registry.npmjs.org".to_owned(), "sum.golang.org".to_owned()];
+        let file = whitelist_file(&hosts).unwrap();
 
         assert_eq!(
-            whitelist_file(&hosts).unwrap(),
-            "^registry\\.npmjs\\.org$\n^sum\\.golang\\.org$\n"
+            file,
+            "^(https?://)?registry\\.npmjs\\.org(:(80|443))?(/.*)?$\n\
+             ^(https?://)?sum\\.golang\\.org(:(80|443))?(/.*)?$\n"
         );
+        assert_eq!(whitelist_file(&[]).unwrap(), "a^b\n");
 
         for bad in ["a.b|c", "", "ex ample.com", "a*.com", "Exa.com"] {
             assert!(whitelist_file(&[bad.to_owned()]).is_err(), "{bad:?}");
@@ -922,6 +1336,7 @@ mod tests {
             "Allow 172.20.0.0/16",
             "FilterDefaultDeny Yes",
             "Filter \"/cfg/whitelist\"",
+            "FilterURLs Yes",
             "FilterType ere",
             "ConnectPort 443",
         ] {
@@ -929,6 +1344,38 @@ mod tests {
         }
 
         assert!(!tinyproxy_conf(None).contains("Allow"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_rejects_symlinks_and_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.txt"), "12345").unwrap();
+        Sandbox::scan_build_dir(root).unwrap();
+
+        std::os::unix::fs::symlink("/etc/passwd", root.join("sub/link")).unwrap();
+
+        let Err(Error::Sandbox(message)) = Sandbox::scan_build_dir(root) else {
+            panic!("a symlink must be rejected");
+        };
+
+        assert!(message.contains("sub/link"), "{message}");
+
+        std::fs::remove_file(root.join("sub/link")).unwrap();
+        std::os::unix::fs::symlink("sub", root.join("dirlink")).unwrap();
+        assert!(Sandbox::scan_build_dir(root).is_err());
+
+        std::fs::remove_file(root.join("dirlink")).unwrap();
+        std::fs::hard_link(root.join("sub/a.txt"), root.join("b.txt")).unwrap();
+        assert!(Sandbox::scan_build_dir(root).is_err());
+
+        let scan = super::scan_dir_blocking(root).unwrap();
+
+        assert_eq!(scan.unsafe_entries, 2);
+        assert_eq!(scan.bytes, 10);
     }
 
     #[test]
@@ -1038,11 +1485,12 @@ mod tests {
 
         fixture_spec(spec.path());
 
-        let sandbox = Sandbox::start(
+        let sandbox = Sandbox::launch(
             &id,
             &stack("curlimages/curl:latest", &["registry.npmjs.org"]),
             spec.path(),
             build.path(),
+            &SandboxOptions::default(),
         )
         .await
         .unwrap();
@@ -1075,6 +1523,28 @@ mod tests {
             "non-whitelisted host must fail: {blocked:?}"
         );
 
+        // No external name resolution from the builder (getent exits 2 for an unknown name)
+        let lookup = sh(&sandbox, "getent hosts example.com").await;
+
+        assert_eq!(lookup.exit_code, 2, "external DNS must fail: {lookup:?}");
+
+        // Whitelisted hosts on other ports are refused too
+        for url in [
+            "https://registry.npmjs.org:8443/",
+            "http://registry.npmjs.org:8080/",
+        ] {
+            let odd = sh(
+                &sandbox,
+                &format!("curl -sS -m 20 -o /dev/null -w '%{{http_code}}' {url}"),
+            )
+            .await;
+
+            assert!(
+                odd.exit_code != 0 || odd.stdout.starts_with('4'),
+                "{url}: {odd:?}"
+            );
+        }
+
         let timed = sandbox
             .exec("sleep 30", Duration::from_secs(1))
             .await
@@ -1101,11 +1571,12 @@ mod tests {
 
         fixture_spec(spec.path());
 
-        let sandbox = Sandbox::start(
+        let sandbox = Sandbox::launch(
             &id,
             &stack("curlimages/curl:latest", &["registry.npmjs.org"]),
             spec.path(),
             build.path(),
+            &SandboxOptions::default(),
         )
         .await
         .unwrap();
@@ -1154,6 +1625,8 @@ mod tests {
                 [
                     "/spec",
                     "/work",
+                    "/tmp",
+                    "/sbin/docker-init",
                     "/etc/hosts",
                     "/etc/hostname",
                     "/etc/resolv.conf"
@@ -1168,5 +1641,199 @@ mod tests {
         sandbox.teardown().await.unwrap();
 
         assert_eq!(leftovers(&id).await.trim(), "");
+    }
+
+    fn plain_stack(image: &str) -> ResolvedStack {
+        stack(image, &["deb.debian.org"])
+    }
+
+    #[tokio::test]
+    async fn hostile_stacks_never_reach_docker() {
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+
+        for bad in [
+            stack("--privileged", &[]),
+            stack("alpine:3", &[]),
+            stack("rust:1", &["example.com"]),
+            stack("rust:1", &["-x"]),
+        ] {
+            let result = Sandbox::start(&unique_id("bad"), &bad, spec.path(), build.path()).await;
+
+            assert!(matches!(result, Err(Error::Config(_))), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker and internet; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn toolchains_run_on_a_read_only_root() {
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        for (image, cmd, expect) in [
+            ("rust:1", "cargo --version", "cargo "),
+            ("golang:1", "go version", "go version"),
+            ("oven/bun:1", "bun --version", "."),
+        ] {
+            let id = unique_id("tool");
+            let spec = tempfile::tempdir().unwrap();
+            let build = tempfile::tempdir().unwrap();
+
+            fixture_spec(spec.path());
+
+            let sandbox = Sandbox::start(&id, &plain_stack(image), spec.path(), build.path())
+                .await
+                .unwrap();
+            let version = sh(&sandbox, cmd).await;
+
+            assert_eq!(version.exit_code, 0, "{image}: {version:?}");
+            assert!(version.stdout.contains(expect), "{image}: {version:?}");
+
+            let root = sh(&sandbox, "touch /usr/x").await;
+            let tmp = sh(&sandbox, "echo ok > /tmp/x && cat /tmp/x").await;
+
+            assert_ne!(root.exit_code, 0, "{image}: the root fs must be read-only");
+            assert_eq!(tmp.stdout.trim(), "ok", "{image}: {tmp:?}");
+
+            if image == "rust:1" {
+                let compiled = sh(
+                    &sandbox,
+                    "cd /tmp && cargo new --offline --vcs none hello -q && cd hello && cargo build --offline -q && ./target/debug/hello",
+                )
+                .await;
+
+                assert_eq!(compiled.stdout.trim(), "Hello, world!", "{compiled:?}");
+            }
+
+            sandbox.teardown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker and internet; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn a_timeout_kills_survivors_even_with_a_cleared_env() {
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        let id = unique_id("kill");
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+
+        let sandbox = Sandbox::launch(
+            &id,
+            &stack("curlimages/curl:latest", &[]),
+            spec.path(),
+            build.path(),
+            &SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        let hung = sandbox
+            .exec(
+                "env -i /bin/sh -c '(sleep 4173 >/dev/null 2>&1 &); sleep 4174'",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+
+        assert!(hung.timed_out, "{hung:?}");
+        assert_eq!(hung.exit_code, -1);
+        assert!(started.elapsed() < Duration::from_secs(30));
+
+        let left = sh(&sandbox, "ps").await;
+
+        assert!(!left.stdout.contains("417"), "survivor: {left:?}");
+
+        let again = sh(&sandbox, "echo alive").await;
+
+        assert_eq!(again.stdout.trim(), "alive");
+
+        sandbox.teardown().await.unwrap();
+
+        assert_eq!(leftovers(&id).await.trim(), "");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker and internet; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn the_build_folder_is_capped_and_scanned() {
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        let id = unique_id("cap");
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+
+        let sandbox = Sandbox::launch(
+            &id,
+            &stack("curlimages/curl:latest", &[]),
+            spec.path(),
+            build.path(),
+            &SandboxOptions {
+                max_work_bytes: 1_000_000,
+                ..SandboxOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let linked = sh(&sandbox, "ln -s /etc/passwd /work/l && echo x > /work/f").await;
+
+        assert_eq!(linked.exit_code, 0, "{linked:?}");
+        assert_eq!(linked.unsafe_entries, 1);
+        assert!(Sandbox::scan_build_dir(build.path()).is_err());
+
+        let big = sandbox
+            .exec(
+                "head -c 3000000 /dev/zero > /work/big",
+                Duration::from_secs(30),
+            )
+            .await;
+
+        assert!(matches!(big, Err(Error::Sandbox(_))), "{big:?}");
+
+        sandbox.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker and internet; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn an_empty_registry_list_still_starts_and_denies_everything() {
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        let id = unique_id("none");
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+
+        let sandbox = Sandbox::launch(
+            &id,
+            &stack("curlimages/curl:latest", &[]),
+            spec.path(),
+            build.path(),
+            &SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+        let out = sh(
+            &sandbox,
+            "curl -sS -m 20 -o /dev/null https://registry.npmjs.org/",
+        )
+        .await;
+
+        assert_ne!(out.exit_code, 0, "{out:?}");
+
+        sandbox.teardown().await.unwrap();
     }
 }
