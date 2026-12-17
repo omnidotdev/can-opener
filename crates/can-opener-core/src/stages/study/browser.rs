@@ -750,6 +750,7 @@ pub(crate) mod fake {
         clicked: Vec<String>,
         typed: Vec<(String, String)>,
         loads: Vec<String>,
+        closed: u32,
     }
 
     #[derive(Default)]
@@ -781,6 +782,10 @@ pub(crate) mod fake {
 
         pub fn loads(&self) -> Vec<String> {
             self.state.lock().unwrap().loads.clone()
+        }
+
+        pub fn closed(&self) -> u32 {
+            self.state.lock().unwrap().closed
         }
 
         pub async fn current_url_for_test(&self) -> Option<String> {
@@ -917,7 +922,9 @@ pub(crate) mod fake {
             Ok(())
         }
 
-        async fn close(&self) {}
+        async fn close(&self) {
+            self.state.lock().unwrap().closed += 1;
+        }
     }
 }
 

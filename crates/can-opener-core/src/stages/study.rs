@@ -14,6 +14,7 @@ pub mod web_tools;
 use crate::model::{Effort, Provider, Usage};
 use crate::run::{Run, Stage};
 use crate::stages::spec::Spec;
+use crate::target::Target;
 use crate::{Error, Result};
 
 /// Where the Scout stage put the fetched source, relative to the study folder
@@ -28,6 +29,11 @@ const MAX_MISSING: usize = 3;
 const STACK_SECTION: &str = "05-stack.md";
 
 const SYSTEM_PROMPT: &str = include_str!("prompts/study_repo.md");
+
+const WEB_SYSTEM_PROMPT: &str = include_str!("prompts/study_web.md");
+
+/// Where saved images go, relative to the study folder
+const ASSETS_DIR: &str = "assets";
 
 const TASK: &str = "Study the original in the source directory and write every spec section.";
 
@@ -64,7 +70,28 @@ pub async fn run_repo(run: &mut Run, provider: &dyn Provider) -> Result<StudyOut
     }
 
     let facts = stack_detect::detect(&source)?;
+    let table = stack_detect::render_markdown(&facts);
+    let raw_spec = seed_raw_spec(&study, &facts, &table)?;
 
+    let agent = crate::agent::Agent::new(
+        Stage::Study,
+        provider,
+        SYSTEM_PROMPT.to_owned(),
+        repo_tools::repo_tools(source, raw_spec.clone()),
+        Effort::High,
+        run.transcripts_dir()?,
+    )?;
+    let outcome = agent.run(TASK).await?;
+
+    finish(run, &raw_spec, &table, outcome.usage)
+}
+
+/// Write `stack.json` and a clean raw spec seeded with the stack table
+fn seed_raw_spec(
+    study: &std::path::Path,
+    facts: &[stack_detect::StackFact],
+    table: &str,
+) -> Result<std::path::PathBuf> {
     crate::util::write_json_atomic(&study.join("stack.json"), &facts)?;
 
     // A rerun starts from a clean raw spec so stale sections cannot pass the checks
@@ -77,25 +104,22 @@ pub async fn run_repo(run: &mut Run, provider: &dyn Provider) -> Result<StudyOut
     }
 
     std::fs::create_dir_all(&raw_spec)?;
-
-    let table = stack_detect::render_markdown(&facts);
-
     crate::util::write_bytes_atomic(&raw_spec.join(STACK_SECTION), table.as_bytes())?;
 
-    let agent = crate::agent::Agent::new(
-        Stage::Study,
-        provider,
-        SYSTEM_PROMPT.to_owned(),
-        repo_tools::repo_tools(source, raw_spec.clone()),
-        Effort::High,
-        run.transcripts_dir()?,
-    )?;
-    let outcome = agent.run(TASK).await?;
+    Ok(raw_spec)
+}
 
-    let mut spec = Spec::read(&raw_spec)?;
+/// Check the raw spec the agent wrote and mark Study done
+fn finish(
+    run: &mut Run,
+    raw_spec: &std::path::Path,
+    table: &str,
+    usage: Usage,
+) -> Result<StudyOutcome> {
+    let mut spec = Spec::read(raw_spec)?;
 
-    keep_stack_table(&mut spec, &table);
-    spec.write(&raw_spec)?;
+    keep_stack_table(&mut spec, table);
+    spec.write(raw_spec)?;
 
     let features = spec.features().len();
     let missing: Vec<String> = spec
@@ -120,19 +144,93 @@ pub async fn run_repo(run: &mut Run, provider: &dyn Provider) -> Result<StudyOut
     Ok(StudyOutcome {
         features,
         missing,
-        usage: outcome.usage,
+        usage,
     })
 }
 
 /// Study a web target
 ///
+/// Launches headless Chromium (logged out, fresh profile, confined to the target's registrable
+/// domain), fingerprints the stack, runs the Study agent with the browser tools, and checks the
+/// raw spec like [`run_repo`]. Images met on the way are saved to `study/assets` for Audit. The
+/// browser is always closed
+///
 /// # Errors
 ///
-/// Always returns [`Error::Stage`]; web study is not implemented yet
-// Async to match `run_repo` so callers need not change when web study lands
-#[allow(clippy::unused_async)]
-pub async fn run_web(_run: &mut Run, _provider: &dyn Provider) -> Result<StudyOutcome> {
-    Err(stage_error("web study not implemented yet"))
+/// Returns [`Error::Config`] when Chromium or Chrome is missing, [`Error::Stage`] when the target
+/// is not a web app, the raw spec has no features, or more than three sections are empty, and
+/// any provider or I/O error
+pub async fn run_web(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutcome> {
+    let (start, guard) = web_target(run)?;
+    let assets = run.dir(Stage::Study)?.join(ASSETS_DIR);
+    let session = browser::ChromiumSession::launch(std::sync::Arc::new(guard), assets).await?;
+
+    run_web_with(run, provider, std::sync::Arc::new(session), &start).await
+}
+
+/// [`run_web`] with the browser supplied, closing it when done
+///
+/// # Errors
+///
+/// Same as [`run_web`], minus the launch error
+pub async fn run_web_with(
+    run: &mut Run,
+    provider: &dyn Provider,
+    session: std::sync::Arc<dyn browser::BrowserSession>,
+    start: &url::Url,
+) -> Result<StudyOutcome> {
+    let result = study_web(run, provider, &session, start).await;
+
+    session.close().await;
+
+    result
+}
+
+fn web_target(run: &Run) -> Result<(url::Url, web_tools::NavGuard)> {
+    let Target::Web { url } = &run.state.target else {
+        return Err(stage_error("the target is not a web app"));
+    };
+    let start = url::Url::parse(url).map_err(|_| stage_error("the web target URL is invalid"))?;
+    let guard = web_tools::NavGuard::new(&start)
+        .ok_or_else(|| stage_error("the web target URL has no host"))?;
+
+    Ok((start, guard))
+}
+
+async fn study_web(
+    run: &mut Run,
+    provider: &dyn Provider,
+    session: &std::sync::Arc<dyn browser::BrowserSession>,
+    start: &url::Url,
+) -> Result<StudyOutcome> {
+    let study = run.dir(Stage::Study)?;
+    let client = web_robots::http_client()?;
+    let robots = web_robots::RobotsCache::new(client.clone());
+    let facts = web_fingerprint::fingerprint(&client, &robots, start).await?;
+    let table = web_fingerprint::render_markdown(&facts);
+    let raw_spec = seed_raw_spec(&study, &facts, &table)?;
+    let tools = web_tools::web_tools(
+        std::sync::Arc::clone(session),
+        start,
+        robots,
+        raw_spec.clone(),
+    )
+    .ok_or_else(|| stage_error("the web target URL has no host"))?;
+    let agent = crate::agent::Agent::new(
+        Stage::Study,
+        provider,
+        WEB_SYSTEM_PROMPT.to_owned(),
+        tools,
+        Effort::High,
+        run.transcripts_dir()?,
+    )?;
+    let outcome = agent
+        .run(&format!(
+            "Study the original web app starting at {start} and write every spec section."
+        ))
+        .await?;
+
+    finish(run, &raw_spec, &table, outcome.usage)
 }
 
 /// Make sure the stack section starts with the detected table, keeping any notes the agent wrote
@@ -157,9 +255,13 @@ fn stage_error(reason: impl Into<String>) -> Error {
 mod tests {
     use std::path::Path;
 
-    use serde_json::{Value, json};
+    use std::sync::Arc;
 
-    use super::{run_repo, run_web};
+    use serde_json::{Value, json};
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{run_repo, run_web, run_web_with};
     use crate::Error;
     use crate::model::ModelConfig;
     use crate::model::Reply;
@@ -167,6 +269,7 @@ mod tests {
     use crate::run::{Run, RunOptions, RunState, Stage};
     use crate::stages::spec::{SECTIONS, Spec};
     use crate::stages::stacks::StackChoice;
+    use crate::stages::study::browser::fake::{FakePage, FakeSession, link};
     use crate::target::Target;
     use crate::terms::TERMS_VERSION;
 
@@ -366,7 +469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_source_and_web_stub_are_stage_errors() {
+    async fn missing_source_and_non_web_target_are_stage_errors() {
         let dir = tempfile::tempdir().unwrap();
         let mut run = make_run(dir.path());
         let provider = ScriptedProvider::new(Vec::new());
@@ -377,7 +480,154 @@ mod tests {
         ));
         assert!(matches!(
             run_web(&mut run, &provider).await.unwrap_err(),
-            Error::Stage { stage: "study", ref reason } if reason == "web study not implemented yet"
+            Error::Stage { stage: "study", ref reason } if reason.contains("not a web app")
         ));
+    }
+
+    async fn web_site() -> MockServer {
+        let server = MockServer::start().await;
+
+        Mock::given(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("server", "caddy")
+                    .set_body_string("<script src=\"/_next/static/a.js\"></script>"),
+            )
+            .mount(&server)
+            .await;
+
+        server
+    }
+
+    fn web_run(root: &Path, url: &str) -> Run {
+        let mut run = make_run(root);
+
+        run.state.target = Target::Web {
+            url: url.to_owned(),
+        };
+
+        run
+    }
+
+    fn web_session(base: &str) -> Arc<FakeSession> {
+        Arc::new(FakeSession::new(vec![(
+            &format!("{base}/"),
+            FakePage {
+                title: "Home".to_owned(),
+                text: "A tool for notes".to_owned(),
+                elements: vec![link(0, "Pricing", &format!("{base}/pricing"))],
+                ..FakePage::default()
+            },
+        )]))
+    }
+
+    fn web_script(base: &str, features: &str) -> Vec<Reply> {
+        let mut script = full_script(features);
+
+        script[0] = Reply::tool_uses(vec![
+            (
+                "a".to_owned(),
+                "navigate".to_owned(),
+                json!({ "url": format!("{base}/") }),
+            ),
+            ("b".to_owned(), "read_page".to_owned(), json!({})),
+            ("c".to_owned(), "network_log".to_owned(), json!({})),
+        ]);
+
+        script
+    }
+
+    #[tokio::test]
+    async fn web_study_writes_the_raw_spec_and_closes_the_browser() {
+        let server = web_site().await;
+        let base = server.uri();
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = web_run(dir.path(), &base);
+        let session = web_session(&base);
+        let provider = ScriptedProvider::new(web_script(
+            &base,
+            "## F1: Take notes\nAcceptance: a note saves\n",
+        ));
+        let start = url::Url::parse(&base).unwrap();
+        let outcome = run_web_with(&mut run, &provider, session.clone(), &start)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.features, 1);
+        assert!(run.state.completed.contains(&Stage::Study));
+        assert_eq!(session.closed(), 1);
+        assert_eq!(session.loads(), [format!("{base}/")]);
+
+        let facts: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("study/stack.json")).unwrap())
+                .unwrap();
+
+        assert!(
+            facts
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["value"] == "Next.js")
+        );
+
+        let stack = std::fs::read_to_string(dir.path().join("study/raw-spec/05-stack.md")).unwrap();
+
+        assert!(stack.contains("Next.js"));
+        assert!(stack.contains("response headers"));
+
+        for name in SECTIONS {
+            assert!(
+                dir.path().join("study/raw-spec").join(name).is_file(),
+                "{name}"
+            );
+        }
+
+        let turn = &provider.turns()[0];
+
+        assert!(turn.system.contains("headless browser"));
+        assert!(turn.system.contains("the original"));
+        assert_eq!(
+            turn.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "click",
+                "navigate",
+                "network_log",
+                "read_page",
+                "screenshot",
+                "type_text",
+                "write_spec_section"
+            ]
+        );
+        assert!(turn.messages[0].to_string().contains(&format!(
+            "Study the original web app starting at {base}/ and write every spec section."
+        )));
+    }
+
+    #[tokio::test]
+    async fn web_study_closes_the_browser_on_failure() {
+        let server = web_site().await;
+        let base = server.uri();
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = web_run(dir.path(), &base);
+        let session = web_session(&base);
+        let provider = ScriptedProvider::new(web_script(&base, "Nothing to list.\n"));
+        let start = url::Url::parse(&base).unwrap();
+        let err = run_web_with(&mut run, &provider, session.clone(), &start)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::Stage { stage: "study", ref reason } if reason.contains("no features")
+        ));
+        assert_eq!(session.closed(), 1);
+        assert!(!run.state.completed.contains(&Stage::Study));
     }
 }
