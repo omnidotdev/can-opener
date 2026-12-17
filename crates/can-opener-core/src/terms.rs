@@ -34,7 +34,12 @@ pub struct Acceptance {
 ///
 /// Returns an I/O error when no home directory can be determined
 pub fn config_dir() -> crate::Result<PathBuf> {
-    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
+    config_dir_from(std::env::var_os(CONFIG_DIR_ENV))
+}
+
+/// The config dir given an optional override; an empty override counts as unset
+fn config_dir_from(override_dir: Option<std::ffi::OsString>) -> crate::Result<PathBuf> {
+    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
 
@@ -49,7 +54,7 @@ pub fn config_dir() -> crate::Result<PathBuf> {
         })
 }
 
-/// The stored acceptance, if any (of any terms version)
+/// The stored acceptance, if any (of any terms version); an unreadable record counts as none
 ///
 /// # Errors
 ///
@@ -79,7 +84,8 @@ pub fn require() -> crate::Result<Acceptance> {
 
 fn accepted_in(dir: &Path) -> crate::Result<Option<Acceptance>> {
     match std::fs::read(dir.join(ACCEPTANCE_FILE)) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        // A corrupt record means the terms must be accepted again, not a hard failure
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -133,7 +139,7 @@ impl AttestationKind {
 }
 
 /// A confirmed attestation, recorded in the run state
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attestation {
     /// Which attestation was confirmed
     pub kind: AttestationKind,
@@ -160,10 +166,11 @@ impl Attestation {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPTANCE_FILE, Acceptance, Attestation, AttestationKind, TERMS_TEXT, TERMS_VERSION,
-        accept_in, accepted_in, require_in,
+        ACCEPTANCE_FILE, Acceptance, Attestation, AttestationKind, NOTICE_TEXT, REPORT_DISCLAIMER,
+        TERMS_TEXT, TERMS_VERSION, accept_in, accepted_in, config_dir_from, require_in,
     };
     use crate::Error;
+    use crate::util::sha256_hex;
 
     fn parse_rfc3339(value: &str) {
         time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
@@ -251,5 +258,76 @@ mod tests {
             AttestationKind::OpenSourceTarget.text(),
             AttestationKind::LoggedInStudy.text()
         );
+    }
+
+    #[test]
+    fn legal_texts_change_only_deliberately() {
+        // Update a hash only together with a reviewed wording change
+        for (name, text, expected) in [
+            (
+                "standard",
+                AttestationKind::Standard.text(),
+                "fd5668503025b3be907996fb2a91d88942ef46d0bea7d9c3e60ef3253825c281",
+            ),
+            (
+                "open source target",
+                AttestationKind::OpenSourceTarget.text(),
+                "4b955d1469c70c86b218dc10731eeef853bc4aed7bf0ddb85a7c8d03fc398c13",
+            ),
+            (
+                "logged-in study",
+                AttestationKind::LoggedInStudy.text(),
+                "7ecfb5640f8a30a9ff23402eb85682747356834d33ac918e43dabfc6762cedeb",
+            ),
+            (
+                "report disclaimer",
+                REPORT_DISCLAIMER,
+                "00937ceee2c951bdeeb59f54dde1bdef172820ba990793b7e6b2c4eeb9b5267c",
+            ),
+            (
+                "notice",
+                NOTICE_TEXT,
+                "8d8f1f1afccadc0bdd8bc9aa1caaf932132f3a2853453b1cac8bc060a6aca5ad",
+            ),
+        ] {
+            assert_eq!(sha256_hex(text.as_bytes()), expected, "{name} text changed");
+        }
+    }
+
+    #[test]
+    fn corrupt_acceptance_is_not_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(ACCEPTANCE_FILE), "{ not json").unwrap();
+
+        assert!(accepted_in(dir.path()).unwrap().is_none());
+        assert!(matches!(
+            require_in(dir.path()),
+            Err(Error::TermsNotAccepted)
+        ));
+        accept_in(dir.path()).unwrap();
+        require_in(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn config_dir_override_wins_when_set() {
+        let dir = config_dir_from(Some("/tmp/acme-config".into())).unwrap();
+
+        assert_eq!(dir, std::path::Path::new("/tmp/acme-config"));
+    }
+
+    #[test]
+    fn config_dir_falls_back_to_platform_dir() {
+        let unset = config_dir_from(None).unwrap();
+        let empty = config_dir_from(Some(std::ffi::OsString::new())).unwrap();
+
+        assert!(unset.is_absolute(), "{}", unset.display());
+        assert_eq!(unset, empty);
+    }
+
+    #[test]
+    fn attestation_compares_by_value() {
+        let attestation = Attestation::confirm(AttestationKind::Standard);
+
+        assert_eq!(attestation.clone(), attestation);
     }
 }

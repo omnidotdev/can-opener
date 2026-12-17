@@ -13,8 +13,9 @@ pub enum ProviderKind {
     OpenaiCompatible,
 }
 
-/// Model settings for a run
+/// Model settings for a run; missing fields take their defaults
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ModelConfig {
     /// Provider API
     pub provider: ProviderKind,
@@ -57,5 +58,15 @@ mod tests {
             serde_json::to_value(ProviderKind::OpenaiCompatible).unwrap(),
             "openai_compatible"
         );
+    }
+
+    #[test]
+    fn missing_fields_use_defaults() {
+        let config: ModelConfig =
+            serde_json::from_value(serde_json::json!({ "model": "acme-large" })).unwrap();
+
+        assert_eq!(config.model, "acme-large");
+        assert_eq!(config.base_url, ModelConfig::default().base_url);
+        assert!(config.fallbacks);
     }
 }

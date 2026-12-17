@@ -13,6 +13,9 @@ pub enum Error {
     /// The rebuild target could not be classified
     #[error("invalid target: {0}")]
     InvalidTarget(String),
+    /// A run id is malformed or does not match its folder
+    #[error("invalid run id: {0}")]
+    InvalidRunId(String),
     /// A policy check blocked the run
     #[error("blocked: {0}")]
     Blocked(String),

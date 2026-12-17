@@ -5,12 +5,35 @@ use std::path::Path;
 
 /// Current UTC time as RFC 3339, truncated to whole seconds
 pub fn now_rfc3339() -> String {
-    let now = time::OffsetDateTime::now_utc()
-        .replace_nanosecond(0)
-        .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    format_rfc3339(time::OffsetDateTime::now_utc())
+}
 
-    now.format(&time::format_description::well_known::Rfc3339)
-        .expect("the current UTC time always formats as RFC 3339")
+/// `at` in UTC as RFC 3339, truncated to whole seconds, for example `2026-12-17T15:30:05Z`
+pub fn format_rfc3339(at: time::OffsetDateTime) -> String {
+    let at = at.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+/// `at` in UTC as a run id timestamp, for example `20261217-153005`
+pub fn format_run_stamp(at: time::OffsetDateTime) -> String {
+    let at = at.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
 }
 
 /// Lowercase hex SHA-256 of `bytes`
@@ -26,19 +49,26 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
-/// Serialize `value` as pretty JSON to `path` atomically: write a sibling `.tmp` file, then rename
+/// Serialize `value` as pretty JSON to `path` atomically
+///
+/// Writes a uniquely named temp file in the same folder, fsyncs it, renames it over `path`, then
+/// fsyncs the folder (on unix) so the rename survives a crash. The temp file is removed on failure
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> crate::Result<()> {
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = Path::new(&tmp_name);
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
 
-    let mut file = std::fs::File::create(tmp)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
+    // `NamedTempFile` opens with `create_new` and deletes itself when dropped before `persist`
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut tmp, value)?;
+    tmp.write_all(b"\n")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
 
-    std::fs::rename(tmp, path)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+
     Ok(())
 }
 
@@ -62,14 +92,54 @@ mod tests {
         assert!(now.ends_with('Z'), "{now}");
     }
 
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn atomic_write_leaves_no_tmp_file() {
+    fn atomic_write_leaves_only_the_target_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("value.json");
 
         write_json_atomic(&path, &serde_json::json!({ "a": 1 })).unwrap();
+        write_json_atomic(&path, &serde_json::json!({ "a": 2 })).unwrap();
 
-        assert!(path.exists());
-        assert!(!dir.path().join("value.json.tmp").exists());
+        assert_eq!(entries(dir.path()), ["value.json"]);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, serde_json::json!({ "a": 2 }));
+    }
+
+    #[test]
+    fn failed_atomic_write_removes_temp_and_keeps_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("value.json");
+        write_json_atomic(&path, &serde_json::json!({ "a": 1 })).unwrap();
+        // JSON object keys must be strings, so a byte-vector key fails to serialize
+        let unserializable = std::collections::BTreeMap::from([(vec![1_u8], 1_u8)]);
+
+        assert!(write_json_atomic(&path, &unserializable).is_err());
+
+        assert_eq!(entries(dir.path()), ["value.json"]);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, serde_json::json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn timestamps_share_one_clock_read() {
+        let at = time::Date::from_calendar_date(2026, time::Month::December, 17)
+            .unwrap()
+            .with_hms_nano(15, 30, 5, 123)
+            .unwrap()
+            .assume_utc();
+
+        assert_eq!(super::format_rfc3339(at), "2026-12-17T15:30:05Z");
+        assert_eq!(super::format_run_stamp(at), "20261217-153005");
     }
 }

@@ -16,13 +16,8 @@ pub enum Target {
     },
 }
 
-/// Hosts whose `<owner>/<repo>` paths are always treated as git repositories
-const FORGE_HOSTS: [&str; 4] = [
-    "github.com",
-    "www.github.com",
-    "gitlab.com",
-    "www.gitlab.com",
-];
+/// Forge hosts whose `<owner>/<repo>` paths are always git repositories
+const FORGE_HOSTS: [&str; 2] = ["github.com", "gitlab.com"];
 
 /// Common two-part public suffixes, so `example.co.uk` names `example` rather than `co`
 const TWO_PART_SUFFIXES: [&str; 4] = ["co.uk", "com.au", "co.jp", "com.br"];
@@ -30,33 +25,27 @@ const TWO_PART_SUFFIXES: [&str; 4] = ["co.uk", "com.au", "co.jp", "com.br"];
 impl Target {
     /// Classify a user-supplied target string
     ///
+    /// Error messages never repeat credentials from the input
+    ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::InvalidTarget`] when the input is empty, uses an
-    /// unsupported URL scheme, or is neither a URL nor an existing git checkout
+    /// Returns [`crate::Error::InvalidTarget`] when the input is empty, carries credentials, uses
+    /// an unsupported URL scheme, or is neither a URL nor an existing git checkout
     pub fn parse(input: &str) -> crate::Result<Self> {
         let input = input.trim();
         if input.is_empty() {
             return Err(invalid("empty target"));
         }
 
-        if let Some(rest) = input.strip_prefix("git@") {
-            return parse_scp_remote(input, rest);
-        }
-
         if input.contains("://") {
             return parse_url(input);
         }
 
-        let lowered = input.to_ascii_lowercase();
-        if FORGE_HOSTS
-            .iter()
-            .any(|host| lowered.starts_with(&format!("{host}/")))
-        {
-            return parse_url(&format!("https://{input}"));
+        if let Some(rest) = input.strip_prefix("git@") {
+            return parse_scp_remote(input, rest);
         }
 
-        parse_local(input)
+        parse_schemeless(input)
     }
 
     /// Short human name used to scan names out of the rebuild (repo name or host label)
@@ -81,47 +70,46 @@ fn parse_scp_remote(input: &str, rest: &str) -> crate::Result<Target> {
                 location: input.to_owned(),
             })
         }
-        _ => Err(invalid(format!(
-            "{input}: expected an SSH remote like git@host:owner/repo.git"
-        ))),
+        _ => Err(invalid(
+            "expected an SSH remote like git@host:owner/repo.git",
+        )),
     }
 }
 
 fn parse_url(input: &str) -> crate::Result<Target> {
-    let url = url::Url::parse(input).map_err(|err| invalid(format!("{input}: {err}")))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| invalid(format!("{input}: URL has no host")))?
-        .to_ascii_lowercase();
+    let url =
+        url::Url::parse(input).map_err(|err| invalid(format!("{}: {err}", redact_raw(input))))?;
 
-    match url.scheme() {
-        // The target is persisted in the run state, so never accept a secret inside it
-        "http" | "https" if !url.username().is_empty() || url.password().is_some() => {
-            return Err(invalid(format!(
-                "{host}: remove the credentials from the URL and sign in separately"
-            )));
-        }
-        "http" | "https" => {}
-        // SSH and git-protocol URLs only ever point at repositories
-        "ssh" | "git" => {
-            return Ok(Target::Repo {
-                location: input.to_owned(),
-            });
-        }
-        scheme => {
-            return Err(invalid(format!(
-                "{input}: unsupported scheme `{scheme}` (use http, https, or a git remote)"
-            )));
-        }
+    let scheme = url.scheme();
+    let is_web = matches!(scheme, "http" | "https");
+    if !is_web && !matches!(scheme, "ssh" | "git") {
+        return Err(invalid(format!(
+            "unsupported scheme `{scheme}` (use http, https, or a git remote)"
+        )));
     }
 
-    let segments: Vec<&str> = url
-        .path_segments()
-        .map(|segments| segments.filter(|s| !s.is_empty()).collect())
-        .unwrap_or_default();
+    let host = url
+        .host_str()
+        .ok_or_else(|| invalid(format!("{scheme} URL has no host")))?
+        .to_ascii_lowercase();
 
-    if FORGE_HOSTS.contains(&host.as_str()) {
-        return forge_repo(&url, &host, &segments);
+    // The target is persisted in the run state, so never accept a secret inside it
+    if url.password().is_some() || (is_web && !url.username().is_empty()) {
+        return Err(invalid(format!(
+            "{scheme}://{host}: remove the credentials from the URL and sign in separately"
+        )));
+    }
+
+    if !is_web {
+        // SSH and git-protocol URLs only ever point at repositories
+        return Ok(Target::Repo {
+            location: input.to_owned(),
+        });
+    }
+
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if FORGE_HOSTS.contains(&host) {
+        return forge_repo(&url, host);
     }
 
     if has_git_suffix(url.path()) {
@@ -135,38 +123,94 @@ fn parse_url(input: &str) -> crate::Result<Target> {
     })
 }
 
-/// Normalize a forge URL to the repository root, dropping deep links like `/tree/main`
-fn forge_repo(url: &url::Url, host: &str, segments: &[&str]) -> crate::Result<Target> {
-    let repo_segments: &[&str] = if host.ends_with("github.com") {
-        segments.get(..2).unwrap_or(segments)
+/// Normalize a forge URL to `https://<host>/<owner>/<repo>`, dropping `www.`, `.git`, and deep links
+fn forge_repo(url: &url::Url, host: &str) -> crate::Result<Target> {
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segments| segments.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    let mut repo_segments: Vec<&str> = if host == "github.com" {
+        segments.into_iter().take(2).collect()
     } else {
         // GitLab allows nested groups, and marks the end of the project path with `-`
-        let end = segments
-            .iter()
-            .position(|s| *s == "-")
-            .unwrap_or(segments.len());
-        &segments[..end]
+        segments.into_iter().take_while(|s| *s != "-").collect()
     };
 
     if repo_segments.len() < 2 {
-        return Err(invalid(format!("{url}: expected {host}/<owner>/<repo>")));
+        return Err(invalid(format!(
+            "https://{host}{}: expected {host}/<owner>/<repo>",
+            url.path()
+        )));
+    }
+
+    if let Some(last) = repo_segments.last_mut() {
+        *last = strip_git_suffix(last);
     }
 
     Ok(Target::Repo {
-        location: format!("{}://{host}/{}", url.scheme(), repo_segments.join("/")),
+        location: format!("https://{host}/{}", repo_segments.join("/")),
     })
+}
+
+/// Classify input without a scheme: a bare forge path, a local checkout, or a mistyped URL
+fn parse_schemeless(input: &str) -> crate::Result<Target> {
+    let head = input.split('/').next().unwrap_or(input);
+    let (has_userinfo, host_port) = head
+        .rsplit_once('@')
+        .map_or((false, head), |(_, host)| (true, host));
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .to_ascii_lowercase();
+    let looks_like_host = is_host_like(&host);
+
+    if looks_like_host && FORGE_HOSTS.contains(&host.strip_prefix("www.").unwrap_or(&host)) {
+        return parse_url(&format!("https://{input}"));
+    }
+
+    if std::path::Path::new(input).exists() {
+        return parse_local(input);
+    }
+
+    if looks_like_host {
+        if has_userinfo {
+            return Err(invalid(format!(
+                "{}: remove the credentials from the URL and sign in separately",
+                redact_raw(input)
+            )));
+        }
+        return Err(invalid(format!(
+            "{input}: not a URL or existing directory (did you mean https://{input}?)"
+        )));
+    }
+
+    Err(invalid(format!(
+        "{}: not a URL, git remote, or existing directory",
+        redact_raw(input)
+    )))
+}
+
+/// Whether `host` looks like a domain name (`app.example.com`) or `localhost`
+fn is_host_like(host: &str) -> bool {
+    host == "localhost"
+        || (host.contains('.')
+            && !host.starts_with(['.', '-'])
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'))
 }
 
 fn parse_local(input: &str) -> crate::Result<Target> {
     let path = std::path::Path::new(input);
     if !path.is_dir() {
-        return Err(invalid(format!(
-            "{input}: not a URL, git remote, or existing directory"
-        )));
+        return Err(invalid(format!("{}: not a directory", redact_raw(input))));
     }
     if !path.join(".git").exists() {
         return Err(invalid(format!(
-            "{input}: directory is not a git repository"
+            "{}: directory is not a git repository",
+            redact_raw(input)
         )));
     }
 
@@ -174,15 +218,44 @@ fn parse_local(input: &str) -> crate::Result<Target> {
     let location = canonical
         .into_os_string()
         .into_string()
-        .map_err(|_| invalid(format!("{input}: path is not valid UTF-8")))?;
+        .map_err(|_| invalid(format!("{}: path is not valid UTF-8", redact_raw(input))))?;
 
     Ok(Target::Repo { location })
 }
 
+/// Input safe to show in an error: anything before an `@` in the authority is hidden
+fn redact_raw(input: &str) -> String {
+    let (prefix, rest) = input
+        .split_once("://")
+        .map_or(("", input), |(scheme, rest)| (scheme, rest));
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+
+    let Some((_, host)) = authority.rsplit_once('@') else {
+        return input.to_owned();
+    };
+    if prefix.is_empty() {
+        format!("***@{host}{tail}")
+    } else {
+        // A URL that failed to parse may hide secrets anywhere, so show only scheme and host
+        format!("{prefix}://{host}")
+    }
+}
+
 fn has_git_suffix(path: &str) -> bool {
-    path.trim_end_matches('/')
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("git"))
+    let path = path.trim_end_matches('/');
+    strip_git_suffix(path).len() < path.len()
+}
+
+/// `value` without a trailing `.git`, matched case-insensitively
+fn strip_git_suffix(value: &str) -> &str {
+    value
+        .len()
+        .checked_sub(4)
+        .filter(|&start| {
+            value.is_char_boundary(start) && value[start..].eq_ignore_ascii_case(".git")
+        })
+        .map_or(value, |start| &value[..start])
 }
 
 fn repo_name(location: &str) -> String {
@@ -192,7 +265,7 @@ fn repo_name(location: &str) -> String {
         .next()
         .unwrap_or(location);
 
-    last.strip_suffix(".git").unwrap_or(last).to_owned()
+    strip_git_suffix(last).to_owned()
 }
 
 fn web_name(raw: &str) -> String {
@@ -363,15 +436,98 @@ mod tests {
         assert_invalid("ftp://x");
     }
 
-    #[test]
-    fn credentials_in_url_are_invalid() {
-        let result = Target::parse("https://user:hunter2@app.example.com/login");
+    fn invalid_message(input: &str) -> String {
+        match Target::parse(input) {
+            Err(Error::InvalidTarget(message)) => message,
+            other => panic!("expected invalid target for {input:?}, got {other:?}"),
+        }
+    }
 
-        let Err(Error::InvalidTarget(message)) = result else {
-            panic!("expected invalid target, got {result:?}");
-        };
-        assert!(!message.contains("hunter2"));
-        assert_invalid("https://token@github.com/acme/widget");
+    #[test]
+    fn credentials_in_url_are_invalid_and_never_echoed() {
+        for (input, secret) in [
+            ("https://user:hunter2@app.example.com/login", "hunter2"),
+            ("https://tok3n@github.com/acme/widget", "tok3n"),
+            ("http://tok3n@app.example.com", "tok3n"),
+            ("ssh://git:s3cret@git.example.com/acme/widget.git", "s3cret"),
+            ("ftp://u:s3cret@files.example.com/x", "s3cret"),
+            ("git://u:s3cret@git.example.com/acme/widget.git", "s3cret"),
+        ] {
+            let message = invalid_message(input);
+
+            assert!(!message.contains(secret), "{input:?} leaked: {message}");
+        }
+    }
+
+    #[test]
+    fn schemeless_credentials_are_never_echoed() {
+        for input in [
+            "tok3n@github.com/acme/widget",
+            "user:tok3n@app.example.com/login",
+            "tok3n@app.example.com",
+        ] {
+            let message = invalid_message(input);
+
+            assert!(!message.contains("tok3n"), "{input:?} leaked: {message}");
+        }
+    }
+
+    #[test]
+    fn unparseable_url_with_credentials_is_never_echoed() {
+        let message = invalid_message("https://user:s3cret@[bad-host/path");
+
+        assert!(!message.contains("s3cret"), "leaked: {message}");
+    }
+
+    #[test]
+    fn ssh_username_without_password_is_allowed() {
+        assert_eq!(
+            Target::parse("ssh://git@git.example.com/acme/widget.git").unwrap(),
+            repo("ssh://git@git.example.com/acme/widget.git")
+        );
+    }
+
+    #[test]
+    fn unsupported_scheme_is_reported_before_host() {
+        let message = invalid_message("ftp://u:s3cret@files.example.com/x");
+
+        assert!(message.contains("ftp"), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+
+        let message = invalid_message("mailto:someone@example.com");
+        assert!(!message.contains("someone"), "{message}");
+    }
+
+    #[test]
+    fn forge_urls_are_normalized() {
+        for input in [
+            "https://www.github.com/acme/widget",
+            "http://github.com/acme/widget",
+            "https://github.com/acme/widget.git",
+            "https://github.com/acme/widget.GIT",
+            "github.com/acme/widget.git",
+            "www.github.com/acme/widget",
+        ] {
+            assert_eq!(
+                Target::parse(input).unwrap(),
+                repo("https://github.com/acme/widget"),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            Target::parse("https://www.gitlab.com/acme/tools/widget.git/-/tree/main").unwrap(),
+            repo("https://gitlab.com/acme/tools/widget")
+        );
+    }
+
+    #[test]
+    fn bare_domain_suggests_https() {
+        let message = invalid_message("app.example.com/login");
+
+        assert!(
+            message.contains("https://app.example.com/login"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -398,6 +554,10 @@ mod tests {
         );
         assert_eq!(
             repo("https://git.example.com/acme/widget.git/").display_name(),
+            "widget"
+        );
+        assert_eq!(
+            repo("https://git.example.com/acme/widget.GIT").display_name(),
             "widget"
         );
     }
