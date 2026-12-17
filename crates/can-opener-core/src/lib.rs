@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod audit;
 pub mod error;
+pub mod license;
 pub mod model;
 pub mod run;
 pub mod sandbox;
