@@ -20,6 +20,8 @@
 
 ### Build from source
 
+Building from source requires Rust 1.88+ and a C compiler (for `aws-lc-sys`).
+
 ```bash
 git clone https://github.com/omnidotdev/can-opener
 cd can-opener
@@ -37,7 +39,8 @@ can-opener --help
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs) 1.85+
+- [Rust](https://rustup.rs) 1.88+
+- A C compiler (e.g. `gcc` or `clang`), needed to build the TLS backend (`aws-lc-sys`)
 - [Bun](https://bun.sh) 1.0+
 
 ### Commands
@@ -81,7 +84,7 @@ bun run version  # syncs `package.json` version to `Cargo.toml`
    - `aarch64-unknown-linux-gnu`
    - `x86_64-apple-darwin`
    - `aarch64-apple-darwin`
-5. **Manually** publish to crates.io: `cargo publish`
+5. **Manually** publish to crates.io: `cargo publish --workspace` (publishes `can-opener-core` before `can-opener`)
 
 ## Ecosystem
 

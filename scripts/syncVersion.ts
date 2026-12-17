@@ -40,19 +40,45 @@ const updateTable = (
   );
 };
 
+/**
+ * Replace the first match of `pattern` in `text`, throwing when nothing
+ * matches so a missing line fails loudly instead of syncing nothing. Match
+ * presence is checked rather than a before/after diff, since an already
+ * synced file (as in the `sync.yml` PR check) legitimately yields no change.
+ */
+const replaceOrThrow = (
+  text: string,
+  pattern: RegExp,
+  replacement: string,
+  label: string,
+): string => {
+  if (!pattern.test(text)) {
+    throw new Error(`Could not find ${label} in Cargo.toml`);
+  }
+
+  return text.replace(pattern, replacement);
+};
+
 let updatedCargo = updateTable(cargo, "workspace.package", (body) =>
-  body.replace(/^version\s*=\s*"[^"]*"/m, `version = "${version}"`),
+  replaceOrThrow(
+    body,
+    /^version\s*=\s*"[^"]*"/m,
+    `version = "${version}"`,
+    "`version` under [workspace.package]",
+  ),
 );
 
 updatedCargo = updateTable(updatedCargo, "workspace.dependencies", (body) =>
   INTERNAL_CRATES.reduce(
     (acc, name) =>
-      acc.replace(
+      replaceOrThrow(
+        acc,
         new RegExp(
           `^(${name}\\s*=\\s*\\{[^}\\n]*\\bversion\\s*=\\s*)"[^"]*"`,
           "m",
         ),
         `$1"${version}"`,
+        `a \`version\` for ${name} under [workspace.dependencies]`,
       ),
     body,
   ),

@@ -2,6 +2,7 @@
 
 /// Core errors
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The user has not accepted the terms
     #[error("terms not accepted (run `can-opener terms --accept`)")]
@@ -39,10 +40,13 @@ pub enum Error {
         /// Failure reason
         reason: String,
     },
+    /// Filesystem or process I/O failed
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// JSON serialization or deserialization failed
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// HTTP request failed
     #[error(transparent)]
     Http(#[from] reqwest::Error),
 }
