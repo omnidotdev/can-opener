@@ -50,8 +50,19 @@ pub enum Error {
         reason: String,
     },
     /// The clean spec still leaks material from the original after every fix round
-    #[error("the clean spec still leaks material from the original:\n{}", crate::audit::leak::summarize(.0))]
-    Leak(Vec<crate::audit::leak::LeakFinding>),
+    ///
+    /// The message carries only counts per kind; the excerpts stay in the report file
+    #[error(
+        "the clean spec still leaks material from the original ({}); details in {}",
+        crate::audit::leak::count_kinds(findings),
+        report.display()
+    )]
+    Leak {
+        /// Findings left after the last fix round
+        findings: Vec<crate::audit::leak::LeakFinding>,
+        /// The leak check report with the details
+        report: std::path::PathBuf,
+    },
     /// Filesystem or process I/O failed
     #[error(transparent)]
     Io(#[from] std::io::Error),

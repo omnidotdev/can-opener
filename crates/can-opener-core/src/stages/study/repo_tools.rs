@@ -63,14 +63,14 @@ pub fn repo_tools(source: PathBuf, raw_spec: PathBuf) -> Vec<Box<dyn Tool>> {
             max_files: MAX_GREP_FILES,
             max_total: MAX_GREP_TOTAL,
         }),
-        Box::new(WriteSpecSection::new(raw_spec)),
+        Box::new(WriteSpecSection::new(raw_spec, "the raw spec")),
     ]
 }
 
 /// The tool that writes raw spec sections into `raw_spec`
 #[must_use]
-pub(crate) fn spec_writer(raw_spec: PathBuf) -> Box<dyn Tool> {
-    Box::new(WriteSpecSection::new(raw_spec))
+pub(crate) fn spec_writer(dir: PathBuf, subject: &'static str) -> Box<dyn Tool> {
+    Box::new(WriteSpecSection::new(dir, subject))
 }
 
 /// Resolve `relative` under `root`, refusing absolute paths, `..`, `.git`, and symlinks
@@ -545,14 +545,17 @@ impl Tool for Grep {
 
 struct WriteSpecSection {
     dir: PathBuf,
+    // What the sections make up, for the tool description
+    subject: &'static str,
     // Serializes append, which reads then rewrites the section
     lock: std::sync::Mutex<()>,
 }
 
 impl WriteSpecSection {
-    const fn new(dir: PathBuf) -> Self {
+    const fn new(dir: PathBuf, subject: &'static str) -> Self {
         Self {
             dir,
+            subject,
             lock: std::sync::Mutex::new(()),
         }
     }
@@ -564,11 +567,12 @@ impl Tool for WriteSpecSection {
         ToolSpec {
             name: "write_spec_section".to_owned(),
             description: format!(
-                "Write one section of the raw spec. The section is one of the file names in the \
+                "Write one section of {}. The section is one of the file names in the \
                  outline. With mode replace, the content becomes the whole section; with mode \
                  append, the content is added after what the section already holds, with a blank \
                  line between. One call carries at most {} KB, and a section holds at most {} KB \
                  in total, so write a long section in chunks: replace first, then append",
+                self.subject,
                 MAX_BYTES / 1024,
                 MAX_BYTES / 1024
             ),

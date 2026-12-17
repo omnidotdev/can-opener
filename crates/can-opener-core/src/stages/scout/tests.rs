@@ -28,6 +28,8 @@ fn make_run(root: &Path, target: Target) -> Run {
                 model: ModelConfig::default(),
                 extra_forbidden_names: Vec::new(),
                 canaries: Vec::new(),
+                allowed_names: Vec::new(),
+                allow_partial_leak_corpus: false,
             },
             completed: Vec::new(),
             terms_version: TERMS_VERSION.to_owned(),

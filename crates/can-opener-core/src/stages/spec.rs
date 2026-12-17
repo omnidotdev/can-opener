@@ -178,6 +178,28 @@ impl Spec {
         Ok(())
     }
 
+    /// Copy only the section files from the spec folder `src` into `dst`, creating it
+    ///
+    /// Anything else in `src` (reviewer notes, check reports, stray files) stays behind, so
+    /// `dst` holds exactly the material Build may see. A missing section is not created
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a section cannot be read or `dst` cannot be written
+    pub fn export_sections(src: &Path, dst: &Path) -> Result<()> {
+        std::fs::create_dir_all(dst)?;
+
+        for name in SECTIONS {
+            match std::fs::read(src.join(name)) {
+                Ok(bytes) => write_bytes_atomic(&dst.join(name), &bytes)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        Ok(())
+    }
+
     /// Features parsed from the features section, in document order
     #[must_use]
     pub fn features(&self) -> Vec<Feature> {
@@ -296,6 +318,35 @@ mod tests {
             .insert("10-features.md".to_owned(), text.to_owned());
 
         spec
+    }
+
+    #[test]
+    fn export_sections_copies_only_the_section_files() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+
+        std::fs::write(src.path().join("00-overview.md"), "overview").unwrap();
+        std::fs::write(src.path().join("10-features.md"), "features").unwrap();
+        std::fs::write(src.path().join("REVIEW.md"), "notes").unwrap();
+        std::fs::write(src.path().join("leak-check.json"), "{}").unwrap();
+        std::fs::write(src.path().join("stray.md"), "stray").unwrap();
+
+        let out = dst.path().join("build-spec");
+
+        Spec::export_sections(src.path(), &out).unwrap();
+
+        let mut found: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+
+        found.sort();
+
+        assert_eq!(found, ["00-overview.md", "10-features.md"]);
+        assert_eq!(
+            std::fs::read_to_string(out.join("00-overview.md")).unwrap(),
+            "overview"
+        );
     }
 
     #[test]

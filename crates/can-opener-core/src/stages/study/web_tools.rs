@@ -610,7 +610,7 @@ pub fn web_tools_paced(
         Box::new(TypeText(Arc::clone(&ctx))),
         Box::new(Screenshot(Arc::clone(&ctx))),
         Box::new(NetworkLog(ctx)),
-        spec_writer(raw_spec),
+        spec_writer(raw_spec, "the raw spec"),
     ])
 }
 

@@ -125,6 +125,12 @@ pub struct RunOptions {
     /// Marker strings planted in the study material; finding one in the clean spec fails Filter
     #[serde(default)]
     pub canaries: Vec<String>,
+    /// Names exempt from the leak checks, for example a generic word that is also the target's name
+    #[serde(default)]
+    pub allowed_names: Vec<String>,
+    /// Let Filter pass when the size cap trimmed the study material it compares against
+    #[serde(default)]
+    pub allow_partial_leak_corpus: bool,
 }
 
 /// Optional behavior changes applied to the rebuild
@@ -276,6 +282,40 @@ impl Run {
         saved
     }
 
+    /// Record `stage` as not finished and persist; unmarking an unfinished stage is a no-op
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be written
+    pub fn unmark_done(&mut self, stage: Stage) -> crate::Result<()> {
+        if !self.state.completed.contains(&stage) {
+            return Ok(());
+        }
+
+        let before = self.state.completed.clone();
+
+        self.state.completed.retain(|done| *done != stage);
+
+        let saved = self.save();
+
+        if saved.is_err() {
+            self.state.completed = before;
+        }
+
+        saved
+    }
+
+    /// Folder for Filter's working files (leak check report, reviewer notes), created on demand
+    ///
+    /// Kept apart from the clean spec folder, which holds only the section files
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder cannot be created
+    pub fn filter_dir(&self) -> crate::Result<PathBuf> {
+        self.ensure_dir("filter")
+    }
+
     /// The first stage in pipeline order not yet finished
     #[must_use]
     pub fn next_stage(&self) -> Option<Stage> {
@@ -363,6 +403,8 @@ mod tests {
             model: ModelConfig::default(),
             extra_forbidden_names: Vec::new(),
             canaries: Vec::new(),
+            allowed_names: Vec::new(),
+            allow_partial_leak_corpus: false,
         }
     }
 
