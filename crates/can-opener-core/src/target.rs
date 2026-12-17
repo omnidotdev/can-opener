@@ -77,8 +77,9 @@ fn parse_scp_remote(input: &str, rest: &str) -> crate::Result<Target> {
 }
 
 fn parse_url(input: &str) -> crate::Result<Target> {
-    let url =
-        url::Url::parse(input).map_err(|err| invalid(format!("{}: {err}", redact_raw(input))))?;
+    // The parse error text and the raw authority can both carry secrets, so neither is echoed
+    let url = url::Url::parse(input)
+        .map_err(|_| invalid(format!("{}: not a valid URL", redact_raw(input))))?;
 
     let scheme = url.scheme();
     let is_web = matches!(scheme, "http" | "https");
@@ -223,22 +224,19 @@ fn parse_local(input: &str) -> crate::Result<Target> {
     Ok(Target::Repo { location })
 }
 
-/// Input safe to show in an error: anything before an `@` in the authority is hidden
+/// Input safe to show in an error: a URL with a scheme shows only `<scheme>://`, and anything
+/// before an `@` in a schemeless authority is hidden
 fn redact_raw(input: &str) -> String {
-    let (prefix, rest) = input
-        .split_once("://")
-        .map_or(("", input), |(scheme, rest)| (scheme, rest));
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
+    if let Some((scheme, _)) = input.split_once("://") {
+        return format!("{scheme}://");
+    }
 
-    let Some((_, host)) = authority.rsplit_once('@') else {
-        return input.to_owned();
-    };
-    if prefix.is_empty() {
-        format!("***@{host}{tail}")
-    } else {
-        // A URL that failed to parse may hide secrets anywhere, so show only scheme and host
-        format!("{prefix}://{host}")
+    let authority_end = input.find(['/', '?', '#']).unwrap_or(input.len());
+    let (authority, tail) = input.split_at(authority_end);
+
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("***@{host}{tail}"),
+        None => input.to_owned(),
     }
 }
 
@@ -477,6 +475,15 @@ mod tests {
         let message = invalid_message("https://user:s3cret@[bad-host/path");
 
         assert!(!message.contains("s3cret"), "leaked: {message}");
+    }
+
+    #[test]
+    fn unparseable_authority_is_never_echoed() {
+        let message = invalid_message("https://user:pa/ss@host:99999");
+
+        assert!(!message.contains("pa/ss"), "leaked: {message}");
+        assert!(!message.contains("user"), "leaked: {message}");
+        assert!(!message.contains("host"), "leaked: {message}");
     }
 
     #[test]

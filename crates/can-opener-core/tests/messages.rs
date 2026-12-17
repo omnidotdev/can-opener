@@ -430,3 +430,87 @@ async fn id_names_the_provider_and_model() {
     assert_eq!(anthropic.id(), "anthropic:claude-opus-5-5");
     assert_eq!(synapse.id(), "synapse:claude-opus-5-5");
 }
+
+#[tokio::test]
+async fn redirects_are_never_followed() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/elsewhere"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/elsewhere"))
+        .respond_with(sse(fixture("text")))
+        .mount(&server)
+        .await;
+
+    let client =
+        MessagesClient::new(&config(&server, ProviderKind::Anthropic, true), api_key()).unwrap();
+
+    let err = client.send(&turn()).await.unwrap_err();
+
+    assert!(matches!(err, Error::Api { status: 302, .. }), "{err:?}");
+
+    let requests = server.received_requests().await.unwrap();
+
+    assert_eq!(requests.len(), 1);
+    assert!(requests.iter().all(|r| r.url.path() == "/v1/messages"));
+}
+
+#[tokio::test]
+async fn truncated_final_event_is_a_stream_ended_error() {
+    let server = MockServer::start().await;
+    let body = format!(
+        "{}event: message_stop\ndata: {{\"type\":\"mess",
+        fixture("text").replace(
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ""
+        )
+    );
+
+    Mock::given(method("POST"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let client =
+        MessagesClient::new(&config(&server, ProviderKind::Anthropic, true), api_key()).unwrap();
+
+    let err = client.send(&turn()).await.unwrap_err();
+
+    assert!(
+        matches!(err, Error::Api { status: 0, ref message } if message.contains("message_stop")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn input_json_deltas_replace_the_start_input() {
+    let server = MockServer::start().await;
+    let events = [
+        r#"{"type":"message_start","message":{"model":"m","usage":{"input_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_09","name":"read_file","input":{"stale":true}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+    let body = format!("data: {}\n\n", events.join("\n\ndata: "));
+
+    Mock::given(method("POST"))
+        .respond_with(sse(body))
+        .mount(&server)
+        .await;
+
+    let client =
+        MessagesClient::new(&config(&server, ProviderKind::Anthropic, true), api_key()).unwrap();
+
+    let reply = client.send(&turn()).await.unwrap();
+
+    assert_eq!(
+        reply.content,
+        vec![json!({
+            "type": "tool_use", "id": "toolu_09", "name": "read_file", "input": { "path": "a" }
+        })]
+    );
+}

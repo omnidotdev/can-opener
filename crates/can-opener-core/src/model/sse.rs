@@ -1,5 +1,7 @@
 //! Minimal server-sent events parser
 
+use crate::{Error, Result};
+
 /// One dispatched event
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
@@ -9,30 +11,47 @@ pub struct SseEvent {
     pub data: String,
 }
 
+/// Longest line accepted, so a hostile or broken stream cannot grow the buffer without bound
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Incremental parser fed with raw response chunks
 #[derive(Debug, Default)]
 pub struct SseParser {
     buf: Vec<u8>,
+    // Bytes at the front of `buf` already known to hold no newline, so a long line fed in many
+    // chunks is not rescanned from its start each time
+    scanned: usize,
     event: String,
     data: Vec<String>,
 }
 
 impl SseParser {
     /// Feed a chunk and return every event it completes
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Api`] when a line exceeds [`MAX_LINE_BYTES`]
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>> {
         self.buf.extend_from_slice(chunk);
 
         let mut events = Vec::new();
         let mut start = 0;
+        let mut scan = self.scanned;
 
         // Lines split on LF only; a newline byte never appears inside a UTF-8 sequence
-        while let Some(offset) = self.buf[start..].iter().position(|&b| b == b'\n') {
-            let end = start + offset;
+        while let Some(offset) = self.buf[scan..].iter().position(|&b| b == b'\n') {
+            let end = scan + offset;
             let raw = &self.buf[start..end];
+
+            if raw.len() > MAX_LINE_BYTES {
+                return Err(too_long());
+            }
+
             let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
             let line = String::from_utf8_lossy(raw).into_owned();
 
             start = end + 1;
+            scan = start;
 
             if let Some(event) = self.line(&line) {
                 events.push(event);
@@ -40,8 +59,13 @@ impl SseParser {
         }
 
         self.buf.drain(..start);
+        self.scanned = self.buf.len();
 
-        events
+        if self.buf.len() > MAX_LINE_BYTES {
+            return Err(too_long());
+        }
+
+        Ok(events)
     }
 
     /// Flush a final event the stream did not terminate with a blank line
@@ -96,9 +120,16 @@ impl SseParser {
     }
 }
 
+fn too_long() -> Error {
+    Error::Api {
+        status: 0,
+        message: "stream line exceeds the size limit".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SseEvent, SseParser};
+    use super::{MAX_LINE_BYTES, SseEvent, SseParser};
 
     fn event(event: &str, data: &str) -> SseEvent {
         SseEvent {
@@ -111,7 +142,9 @@ mod tests {
     fn parses_lf_events() {
         let mut parser = SseParser::default();
 
-        let events = parser.feed(b"event: ping\ndata: {}\n\nevent: a\ndata: 1\n\n");
+        let events = parser
+            .feed(b"event: ping\ndata: {}\n\nevent: a\ndata: 1\n\n")
+            .unwrap();
 
         assert_eq!(events, vec![event("ping", "{}"), event("a", "1")]);
     }
@@ -120,7 +153,7 @@ mod tests {
     fn parses_crlf_events() {
         let mut parser = SseParser::default();
 
-        let events = parser.feed(b"event: ping\r\ndata: {}\r\n\r\n");
+        let events = parser.feed(b"event: ping\r\ndata: {}\r\n\r\n").unwrap();
 
         assert_eq!(events, vec![event("ping", "{}")]);
     }
@@ -129,7 +162,7 @@ mod tests {
     fn joins_multi_line_data() {
         let mut parser = SseParser::default();
 
-        let events = parser.feed(b"data: one\ndata:two\n\n");
+        let events = parser.feed(b"data: one\ndata:two\n\n").unwrap();
 
         assert_eq!(events, vec![event("message", "one\ntwo")]);
     }
@@ -138,7 +171,9 @@ mod tests {
     fn skips_comments_and_unknown_fields() {
         let mut parser = SseParser::default();
 
-        let events = parser.feed(b": keepalive\nid: 7\nretry: 100\nevent: x\ndata: y\n\n");
+        let events = parser
+            .feed(b": keepalive\nid: 7\nretry: 100\nevent: x\ndata: y\n\n")
+            .unwrap();
 
         assert_eq!(events, vec![event("x", "y")]);
     }
@@ -147,7 +182,7 @@ mod tests {
     fn blank_line_without_data_dispatches_nothing() {
         let mut parser = SseParser::default();
 
-        let events = parser.feed(b"\n\nevent: lonely\n\ndata: z\n\n");
+        let events = parser.feed(b"\n\nevent: lonely\n\ndata: z\n\n").unwrap();
 
         assert_eq!(events, vec![event("message", "z")]);
     }
@@ -159,7 +194,7 @@ mod tests {
 
         let events: Vec<_> = input
             .iter()
-            .flat_map(|byte| parser.feed(&[*byte]))
+            .flat_map(|byte| parser.feed(&[*byte]).unwrap())
             .collect();
 
         assert_eq!(events, vec![event("delta", "{\"text\":\"héllo\"}")]);
@@ -169,7 +204,44 @@ mod tests {
     fn finish_flushes_a_final_event_without_trailing_blank_line() {
         let mut parser = SseParser::default();
 
-        assert_eq!(parser.feed(b"event: end\ndata: last"), Vec::new());
+        assert_eq!(parser.feed(b"event: end\ndata: last").unwrap(), Vec::new());
         assert_eq!(parser.finish(), Some(event("end", "last")));
+    }
+
+    #[test]
+    fn line_over_the_cap_is_an_error() {
+        let mut parser = SseParser::default();
+        let chunk = vec![b'a'; MAX_LINE_BYTES / 4];
+
+        for _ in 0..4 {
+            parser.feed(&chunk).unwrap();
+        }
+
+        assert!(parser.feed(b"a").is_err());
+    }
+
+    #[test]
+    fn complete_line_over_the_cap_is_an_error() {
+        let mut parser = SseParser::default();
+        let mut chunk = b"data: ".to_vec();
+
+        chunk.resize(MAX_LINE_BYTES + 1, b'a');
+        chunk.push(b'\n');
+
+        assert!(parser.feed(&chunk).is_err());
+    }
+
+    #[test]
+    fn long_line_fed_in_many_chunks_is_parsed() {
+        let mut parser = SseParser::default();
+        let payload = "x".repeat(1_000_000);
+        let input = format!("data: {payload}\n\n");
+        let mut events = Vec::new();
+
+        for chunk in input.as_bytes().chunks(7) {
+            events.extend(parser.feed(chunk).unwrap());
+        }
+
+        assert_eq!(events, vec![event("message", &payload)]);
     }
 }

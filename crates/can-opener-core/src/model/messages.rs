@@ -19,6 +19,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const OVERLOADED_STATUS: u16 = 529;
+// An error body is read only far enough to find its message
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Messages API client; `Debug` never shows credentials
 #[derive(Debug)]
@@ -60,12 +62,14 @@ impl MessagesClient {
             .user_agent(concat!("can-opener/", env!("CARGO_PKG_VERSION")))
             .timeout(TOTAL_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
+            // A redirect would forward the credential headers, so any redirect is an error
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         Ok(Self {
             http,
             kind: config.provider,
-            url: format!("{}/v1/messages", config.base_url.trim_end_matches('/')),
+            url: messages_url(&config.base_url),
             model: config.model.clone(),
             fallbacks,
             headers,
@@ -129,33 +133,50 @@ impl MessagesClient {
         let mut attempt = 0;
 
         loop {
-            let response = self
+            // Only the initial `send` is retried on a transport failure, because no response
+            // bytes exist yet; once streaming has begun a retry could bill the same request twice
+            let response = match self
                 .http
                 .post(&self.url)
                 .headers(self.headers.clone())
                 .json(body)
                 .send()
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    let outcome = if err.is_connect() {
+                        Outcome::Connect
+                    } else if err.is_timeout() {
+                        Outcome::Timeout
+                    } else {
+                        Outcome::Other
+                    };
+
+                    if attempt < MAX_RETRIES && should_retry(outcome) {
+                        tokio::time::sleep(backoff_delay(self.backoff, attempt, None)).await;
+                        attempt += 1;
+                        continue;
+                    }
+
+                    return Err(err.into());
+                }
+            };
             let status = response.status();
 
             if status.is_success() {
                 return Ok(response);
             }
 
-            let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status.as_u16() == OVERLOADED_STATUS
-                || status.is_server_error();
-
-            if retryable && attempt < MAX_RETRIES {
-                let delay = retry_after(response.headers())
-                    .unwrap_or_else(|| self.backoff.saturating_mul(1 << attempt));
+            if attempt < MAX_RETRIES && should_retry(Outcome::Status(status.as_u16())) {
+                let delay = backoff_delay(self.backoff, attempt, retry_after(response.headers()));
 
                 tokio::time::sleep(delay).await;
                 attempt += 1;
                 continue;
             }
 
-            let text = response.text().await.unwrap_or_default();
+            let text = read_capped(response).await;
 
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -163,6 +184,63 @@ impl MessagesClient {
             });
         }
     }
+}
+
+/// How a request attempt ended, for the retry decision
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Status(u16),
+    Connect,
+    Timeout,
+    Other,
+}
+
+/// Whether an attempt that ended this way is worth repeating
+///
+/// 429 and 529 are rate limits and overload; of the 5xx only the gateway and availability codes
+/// are transient (501 and 505 will never succeed on a repeat)
+const fn should_retry(outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Status(status) => {
+            matches!(status, 429 | 500 | 502 | 503 | 504 | OVERLOADED_STATUS)
+        }
+        Outcome::Connect | Outcome::Timeout => true,
+        Outcome::Other => false,
+    }
+}
+
+/// Delay before retry number `attempt` (from zero): the server's `retry-after` when given, else
+/// `base` doubled per attempt, never past [`MAX_RETRY_AFTER`]
+fn backoff_delay(base: Duration, attempt: u32, retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or_else(|| base.saturating_mul(1_u32.checked_shl(attempt).unwrap_or(u32::MAX)))
+        .min(MAX_RETRY_AFTER)
+}
+
+/// Base URL joined to the messages endpoint, tolerating a trailing slash or a `/v1` suffix
+fn messages_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+
+    format!("{}/v1/messages", base.trim_end_matches('/'))
+}
+
+/// Read at most [`MAX_ERROR_BODY_BYTES`] of an error response body as lossy text
+async fn read_capped(response: reqwest::Response) -> String {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+
+    while let Some(Ok(chunk)) = stream.next().await {
+        let room = MAX_ERROR_BODY_BYTES - body.len();
+
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+
+        if body.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 #[async_trait::async_trait]
@@ -174,13 +252,18 @@ impl Provider for MessagesClient {
         let mut state = StreamState::default();
 
         while let Some(chunk) = stream.next().await {
-            for event in parser.feed(&chunk?) {
+            for event in parser.feed(&chunk?)? {
                 state.handle(&event)?;
             }
         }
 
+        // A final event cut off mid-JSON is a truncated stream, reported by `finish` like any
+        // other stream that ends before `message_stop`
         if let Some(event) = parser.finish() {
-            state.handle(&event)?;
+            match state.handle(&event) {
+                Ok(()) | Err(Error::Json(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
 
         state.finish(&self.model)
@@ -312,6 +395,10 @@ impl Block {
 
     /// Return the final block and, for a client tool call whose input is not a JSON object,
     /// its id and raw input
+    ///
+    /// Streamed `input_json_delta` text replaces any `input` the block started with. A
+    /// `server_tool_use` block with invalid JSON also becomes `{}` but gets no entry in
+    /// `invalid_tool_inputs`, since only client tools need an error result sent back
     fn finish(mut self) -> (Value, Option<(String, String)>) {
         let Some(raw) = self.partial_json.take() else {
             return (self.value, None);
@@ -390,6 +477,8 @@ impl StreamState {
                 merge_usage(&mut self.usage, &data["usage"]);
             }
             "message_stop" => self.complete = true,
+            // A mid-stream error event is deliberately not retried: the reply has already begun
+            // and a repeat could bill the request twice
             "error" => {
                 let error = &data["error"];
                 let status = if error["type"] == "overloaded_error" {
@@ -417,7 +506,7 @@ impl StreamState {
         if !self.complete {
             return Err(Error::Api {
                 status: 0,
-                message: "stream ended before the reply was complete".to_owned(),
+                message: "stream ended before message_stop".to_owned(),
             });
         }
 
@@ -475,6 +564,72 @@ fn merge_usage(usage: &mut Usage, value: &Value) {
     for (key, slot) in fields {
         if let Some(count) = value.get(key).and_then(Value::as_u64) {
             *slot = count;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Outcome, backoff_delay, messages_url, should_retry};
+
+    #[test]
+    fn retries_only_transient_statuses() {
+        for status in [429, 500, 502, 503, 504, 529] {
+            assert!(should_retry(Outcome::Status(status)), "{status}");
+        }
+
+        for status in [200, 400, 401, 403, 404, 501, 505, 511] {
+            assert!(!should_retry(Outcome::Status(status)), "{status}");
+        }
+    }
+
+    #[test]
+    fn retries_connect_and_timeout_but_not_other_transport_errors() {
+        assert!(should_retry(Outcome::Connect));
+        assert!(should_retry(Outcome::Timeout));
+        assert!(!should_retry(Outcome::Other));
+    }
+
+    #[test]
+    fn default_backoff_doubles_from_one_second() {
+        let delays: Vec<_> = (0..3)
+            .map(|attempt| backoff_delay(Duration::from_secs(1), attempt, None))
+            .collect();
+
+        assert_eq!(
+            delays,
+            [
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4)
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_after_wins_and_everything_is_capped_at_five_minutes() {
+        let base = Duration::from_secs(1);
+
+        assert_eq!(
+            backoff_delay(base, 2, Some(Duration::from_secs(7))),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            backoff_delay(base, 0, Some(Duration::from_secs(9999))),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            backoff_delay(Duration::from_secs(200), 2, None),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn base_urls_join_to_one_messages_endpoint() {
+        for base in ["https://x", "https://x/", "https://x/v1", "https://x/v1/"] {
+            assert_eq!(messages_url(base), "https://x/v1/messages", "{base}");
         }
     }
 }
