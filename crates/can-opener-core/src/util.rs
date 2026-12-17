@@ -72,6 +72,24 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> crate::
     Ok(())
 }
 
+/// Write `bytes` to `path` atomically, with the same guarantees as [`write_json_atomic`]
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{now_rfc3339, sha256_hex, write_json_atomic};
