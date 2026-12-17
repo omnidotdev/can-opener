@@ -1,8 +1,12 @@
 //! Tool-use agent loop
 
 use std::io::Write as _;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use futures_util::future::join_all;
 use serde_json::{Map, Value, json};
 
@@ -12,7 +16,12 @@ use crate::util::{now_rfc3339, sha256_hex};
 use crate::{Error, Result};
 
 const DEFAULT_MAX_TURNS: usize = 200;
+const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const INVALID_JSON: &str = "INVALID_JSON: tool input was not valid JSON; send the call again";
+const TRUNCATED: &str =
+    "Truncated by max_tokens before this call finished; send it again, smaller if needed";
+
+static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Result of running a tool
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +35,9 @@ pub enum ToolOutput {
 }
 
 /// A client tool the model may call
+///
+/// When the model emits several tool calls in one turn, the agent runs them concurrently, so
+/// `call` may be entered many times at once and must not assume exclusive access
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     /// Name, description, and input schema
@@ -60,8 +72,12 @@ pub struct Agent<'a> {
     pub effort: Effort,
     /// Most requests one run may send (default 200)
     pub max_turns: usize,
+    /// Longest one tool call may run before it becomes a `TIMEOUT` error (default 15 minutes)
+    pub tool_timeout: Duration,
     /// Folder for the stage transcripts
     pub transcript_dir: PathBuf,
+    // Specs read once at construction; `tools` must not be changed afterwards
+    specs: Vec<ToolSpec>,
 }
 
 impl<'a> Agent<'a> {
@@ -74,17 +90,26 @@ impl<'a> Agent<'a> {
         stage: Stage,
         provider: &'a dyn Provider,
         system: String,
-        mut tools: Vec<Box<dyn Tool>>,
+        tools: Vec<Box<dyn Tool>>,
         effort: Effort,
         transcript_dir: PathBuf,
     ) -> Result<Self> {
-        tools.sort_by_cached_key(|tool| tool.spec().name);
+        let mut pairs: Vec<(ToolSpec, Box<dyn Tool>)> =
+            tools.into_iter().map(|tool| (tool.spec(), tool)).collect();
 
-        let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
+        pairs.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
-        if let Some([name, _]) = names.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(Error::Config(format!("duplicate tool name `{name}`")));
+        if let Some([(first, _), _]) = pairs
+            .windows(2)
+            .find(|pair| pair[0].0.name == pair[1].0.name)
+        {
+            return Err(Error::Config(format!(
+                "duplicate tool name `{}`",
+                first.name
+            )));
         }
+
+        let (specs, tools) = pairs.into_iter().unzip();
 
         Ok(Self {
             stage,
@@ -93,7 +118,9 @@ impl<'a> Agent<'a> {
             tools,
             effort,
             max_turns: DEFAULT_MAX_TURNS,
+            tool_timeout: DEFAULT_TOOL_TIMEOUT,
             transcript_dir,
+            specs,
         })
     }
 
@@ -106,55 +133,86 @@ impl<'a> Agent<'a> {
     pub async fn run(&self, task: &str) -> Result<Outcome> {
         std::fs::create_dir_all(&self.transcript_dir)?;
 
-        let specs: Vec<ToolSpec> = self.tools.iter().map(|tool| tool.spec()).collect();
-        let mut messages = vec![json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": task }],
-        })];
+        let run_id = format!(
+            "{}-{}",
+            now_rfc3339(),
+            RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        // The one conversation, extended in place so no turn copies the history
+        let mut turn = Turn {
+            system: self.system.clone(),
+            tools: self.specs.clone(),
+            messages: vec![json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": task }],
+            })],
+            effort: self.effort,
+        };
         let mut usage = Usage::default();
         let mut turns = 0;
+        let mut recorded = 0;
 
         loop {
             if turns >= self.max_turns {
                 return Err(self.stage_error("turn limit reached"));
             }
 
-            let turn = Turn {
-                system: self.system.clone(),
-                tools: specs.clone(),
-                messages: messages.clone(),
-                effort: self.effort,
-            };
             let reply = self.provider.send(&turn).await?;
 
             turns += 1;
-            self.record(turns, &turn, &reply)?;
+            self.record(&run_id, turns, recorded, &turn, &reply)?;
+            recorded = turn.messages.len();
             add_usage(&mut usage, &reply.usage);
-            messages.push(json!({ "role": "assistant", "content": reply.content }));
 
-            match reply.stop {
-                Stop::EndTurn => {
-                    return Ok(Outcome {
-                        text: final_text(&reply.content),
-                        usage,
-                        turns,
-                    });
-                }
+            let Reply {
+                content,
+                stop,
+                invalid_tool_inputs,
+                ..
+            } = reply;
+            let text = final_text(&content);
+            let calls: Vec<Value> = content
+                .iter()
+                .filter(|block| block["type"] == "tool_use")
+                .cloned()
+                .collect();
+
+            // History is append-only: the assistant content goes back exactly as received
+            turn.messages
+                .push(json!({ "role": "assistant", "content": content }));
+
+            match stop {
+                Stop::EndTurn => return Ok(Outcome { text, usage, turns }),
                 Stop::ToolUse => {
-                    let results = self.run_tools(&reply).await;
-
-                    if results.is_empty() {
+                    if calls.is_empty() {
                         return Err(self.stage_error("tool_use stop without any tool call"));
                     }
 
-                    messages.push(json!({ "role": "user", "content": results }));
+                    let results = join_all(
+                        calls
+                            .iter()
+                            .map(|call| self.run_call(call, &invalid_tool_inputs)),
+                    )
+                    .await;
+
+                    turn.messages
+                        .push(json!({ "role": "user", "content": results }));
                 }
                 // The assistant content is already appended; send the same conversation again
                 Stop::PauseTurn => {}
-                Stop::MaxTokens => messages.push(json!({
-                    "role": "user",
-                    "content": [{ "type": "text", "text": "Continue." }],
-                })),
+                Stop::MaxTokens => {
+                    // A call cut off mid-input is never run, but each still needs a result
+                    let mut content: Vec<Value> = calls
+                        .iter()
+                        .map(|call| {
+                            tool_result(call["id"].as_str().unwrap_or_default(), TRUNCATED, true)
+                        })
+                        .collect();
+
+                    content.push(json!({ "type": "text", "text": "Continue." }));
+                    turn.messages
+                        .push(json!({ "role": "user", "content": content }));
+                }
                 Stop::Refusal {
                     category,
                     explanation,
@@ -178,56 +236,66 @@ impl<'a> Agent<'a> {
         }
     }
 
-    /// Run every tool call in `reply` concurrently and return the result blocks in call order
-    async fn run_tools(&self, reply: &Reply) -> Vec<Value> {
-        let calls = reply
-            .content
-            .iter()
-            .filter(|block| block["type"] == "tool_use")
-            .map(|block| self.run_call(block, reply));
-
-        join_all(calls).await
-    }
-
-    async fn run_call(&self, block: &Value, reply: &Reply) -> Value {
+    /// Run one tool call; a panic or a timeout becomes an error result
+    async fn run_call(&self, block: &Value, invalid: &[(String, String)]) -> Value {
         let id = block["id"].as_str().unwrap_or_default();
         let name = block["name"].as_str().unwrap_or_default();
-        let error = |message: String| tool_result(id, &json!(message), true);
 
-        if reply.invalid_tool_inputs.iter().any(|(bad, _)| bad == id) {
-            return error(INVALID_JSON.to_owned());
+        if invalid.iter().any(|(bad, _)| bad == id) {
+            return tool_result(id, INVALID_JSON, true);
         }
 
-        let Some(tool) = self.tools.iter().find(|tool| tool.spec().name == name) else {
-            return error(format!("UNKNOWN_TOOL: no tool named `{name}`"));
+        let Some(index) = self.specs.iter().position(|spec| spec.name == name) else {
+            return tool_result(id, &format!("UNKNOWN_TOOL: no tool named `{name}`"), true);
         };
 
-        if let Err(reason) = validate(&tool.spec().schema, &block["input"], "input") {
-            return error(format!("INVALID_INPUT: {reason}"));
+        if let Err(reason) = validate(&self.specs[index].schema, &block["input"], "input") {
+            return tool_result(id, &format!("INVALID_INPUT: {reason}"), true);
         }
 
-        match tool.call(block["input"].clone()).await {
-            ToolOutput::Text(text) => tool_result(id, &json!(text), false),
-            ToolOutput::Blocks(blocks) => tool_result(id, &Value::Array(blocks), false),
-            ToolOutput::Error(message) => tool_result(id, &json!(message), true),
+        let call = AssertUnwindSafe(self.tools[index].call(block["input"].clone())).catch_unwind();
+
+        match tokio::time::timeout(self.tool_timeout, call).await {
+            Err(_) => tool_result(
+                id,
+                &format!(
+                    "TIMEOUT: tool `{name}` ran longer than {:?}",
+                    self.tool_timeout
+                ),
+                true,
+            ),
+            Ok(Err(_)) => tool_result(id, &format!("PANIC: tool `{name}` crashed"), true),
+            Ok(Ok(ToolOutput::Text(text))) => tool_result(id, &text, false),
+            Ok(Ok(ToolOutput::Blocks(blocks))) => tool_result_with(id, Value::Array(blocks), false),
+            Ok(Ok(ToolOutput::Error(message))) => tool_result(id, &message, true),
         }
     }
 
-    /// Append the metadata line and the full request and reply for one send
-    fn record(&self, turn_number: usize, turn: &Turn, reply: &Reply) -> Result<()> {
+    /// Append the metadata line, and the full request delta and reply, for one send
+    ///
+    /// `since` is how many messages earlier sends already recorded
+    fn record(
+        &self,
+        run_id: &str,
+        turn_number: usize,
+        since: usize,
+        turn: &Turn,
+        reply: &Reply,
+    ) -> Result<()> {
         let stage = self.stage.name();
         let usage = serde_json::to_value(reply.usage)?;
-        let messages = serde_json::to_vec(&turn.messages)?;
         let at = now_rfc3339();
+        let tools = tools_json(&turn.tools);
 
         append_line(
             &self.transcript_dir,
             &format!("{stage}.jsonl"),
             &json!({
+                "run_id": run_id,
                 "turn": turn_number,
                 "system_sha256": sha256_hex(turn.system.as_bytes()),
-                "tools_sha256": sha256_hex(&serde_json::to_vec(&tools_json(&turn.tools))?),
-                "messages_sha256": sha256_hex(&messages),
+                "tools_sha256": sha256_hex(&serde_json::to_vec(&tools)?),
+                "messages_sha256": sha256_hex(&serde_json::to_vec(&turn.messages)?),
                 "provider": self.provider.id(),
                 "model": reply.model,
                 "usage": usage,
@@ -236,17 +304,24 @@ impl<'a> Agent<'a> {
             }),
         )?;
 
+        let mut request = Map::new();
+
+        // System and tools never change within a run, so only the first line carries them
+        if turn_number == 1 {
+            request.insert("system".to_owned(), json!(turn.system));
+            request.insert("tools".to_owned(), tools);
+        }
+
+        request.insert("new_messages".to_owned(), json!(&turn.messages[since..]));
+
         append_line(
             &self.transcript_dir,
             &format!("{stage}.full.jsonl"),
             &json!({
+                "run_id": run_id,
                 "turn": turn_number,
                 "at": at,
-                "request": {
-                    "system": turn.system,
-                    "tools": tools_json(&turn.tools),
-                    "messages": turn.messages,
-                },
+                "request": request,
                 "reply": {
                     "content": reply.content,
                     "stop": stop_name(&reply.stop),
@@ -259,12 +334,16 @@ impl<'a> Agent<'a> {
     }
 }
 
-fn tool_result(id: &str, content: &Value, is_error: bool) -> Value {
+fn tool_result(id: &str, text: &str, is_error: bool) -> Value {
+    tool_result_with(id, json!(text), is_error)
+}
+
+fn tool_result_with(id: &str, content: Value, is_error: bool) -> Value {
     let mut block = Map::new();
 
     block.insert("type".to_owned(), json!("tool_result"));
     block.insert("tool_use_id".to_owned(), json!(id));
-    block.insert("content".to_owned(), content.clone());
+    block.insert("content".to_owned(), content);
 
     if is_error {
         block.insert("is_error".to_owned(), json!(true));
@@ -327,29 +406,54 @@ fn append_line(dir: &Path, file: &str, line: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Check `value` against the supported JSON Schema subset: `type`, `required`, `properties`,
-/// `additionalProperties: false`, `enum`, and `items`
-fn validate(schema: &Value, value: &Value, path: &str) -> std::result::Result<(), String> {
-    if let Some(kind) = schema["type"].as_str() {
-        let ok = match kind {
-            "object" => value.is_object(),
-            "string" => value.is_string(),
-            "boolean" => value.is_boolean(),
-            "array" => value.is_array(),
-            "number" => value.is_number(),
-            "integer" => {
-                value.is_i64()
-                    || value.is_u64()
-                    || value
-                        .as_f64()
-                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
-            }
-            _ => true,
-        };
-
-        if !ok {
-            return Err(format!("`{path}` must be of type {kind}"));
+/// Whether `value` has JSON type `kind`; an unknown type name is an error
+fn type_matches(kind: &str, value: &Value) -> std::result::Result<bool, String> {
+    Ok(match kind {
+        "object" => value.is_object(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "null" => value.is_null(),
+        "number" => value.is_number(),
+        "integer" => {
+            value.is_i64()
+                || value.is_u64()
+                || value
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
         }
+        other => return Err(format!("unsupported schema type `{other}`")),
+    })
+}
+
+/// Check `value` against the supported JSON Schema subset: `type` (a name or an array of names),
+/// `enum`, `anyOf`, `required`, `properties`, `additionalProperties` (`false` or a schema), and
+/// `items`
+fn validate(schema: &Value, value: &Value, path: &str) -> std::result::Result<(), String> {
+    let kinds: Vec<&str> = match &schema["type"] {
+        Value::String(kind) => vec![kind.as_str()],
+        Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+
+    if !kinds.is_empty() {
+        let mut matched = false;
+
+        for kind in &kinds {
+            matched |= type_matches(kind, value)?;
+        }
+
+        if !matched {
+            return Err(format!("`{path}` must be of type {}", kinds.join(" or ")));
+        }
+    }
+
+    if let Some(branches) = schema["anyOf"].as_array()
+        && !branches
+            .iter()
+            .any(|branch| validate(branch, value, path).is_ok())
+    {
+        return Err(format!("`{path}` does not match any allowed schema"));
     }
 
     if let Some(options) = schema["enum"].as_array()
@@ -371,13 +475,17 @@ fn validate(schema: &Value, value: &Value, path: &str) -> std::result::Result<()
         }
 
         let properties = schema["properties"].as_object();
+        let extra = &schema["additionalProperties"];
 
         for (key, item) in object {
+            let child = format!("{path}.{key}");
+
             match properties.and_then(|props| props.get(key)) {
-                Some(property) => validate(property, item, &format!("{path}.{key}"))?,
-                None if schema["additionalProperties"] == false => {
+                Some(property) => validate(property, item, &child)?,
+                None if *extra == false => {
                     return Err(format!("`{path}` has unexpected property `{key}`"));
                 }
+                None if extra.is_object() => validate(extra, item, &child)?,
                 None => {}
             }
         }
@@ -517,6 +625,7 @@ mod tests {
         let line = &lines[0];
 
         assert_eq!(line["turn"], 1);
+        assert!(line["run_id"].as_str().unwrap().contains('T'));
         assert_eq!(line["system_sha256"], sha256_hex(b"sys"));
         assert_eq!(
             line["tools_sha256"],
@@ -541,7 +650,7 @@ mod tests {
         let full: Value = serde_json::from_str(full.lines().next().unwrap()).unwrap();
 
         assert_eq!(
-            full["request"]["messages"][0]["content"][0]["text"],
+            full["request"]["new_messages"][0]["content"][0]["text"],
             "do it"
         );
         assert_eq!(full["reply"]["content"][0]["text"], "all done");
@@ -922,5 +1031,216 @@ mod tests {
         assert!(validate(&schema, &json!({ "ok": 1 }), "input").is_err());
         assert!(validate(&schema, &json!({ "list": ["x", 2] }), "input").is_err());
         assert!(validate(&schema, &json!([]), "input").is_err());
+    }
+
+    struct Slow;
+
+    #[async_trait::async_trait]
+    impl Tool for Slow {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow".to_owned(),
+                description: String::new(),
+                schema: json!({ "type": "object" }),
+            }
+        }
+
+        async fn call(&self, _input: Value) -> ToolOutput {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            ToolOutput::Text("late".to_owned())
+        }
+    }
+
+    struct Boom;
+
+    #[async_trait::async_trait]
+    impl Tool for Boom {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "boom".to_owned(),
+                description: String::new(),
+                schema: json!({ "type": "object" }),
+            }
+        }
+
+        async fn call(&self, _input: Value) -> ToolOutput {
+            panic!("tool bug");
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_calls_get_error_results_and_continue_in_one_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cut = Reply::tool_uses(vec![
+            ("a".to_owned(), "read".to_owned(), json!({ "p": 1 })),
+            ("b".to_owned(), "read".to_owned(), json!({})),
+        ]);
+
+        cut.stop = Stop::MaxTokens;
+        cut.content
+            .insert(0, json!({ "type": "text", "text": "so far" }));
+
+        let provider = ScriptedProvider::new(vec![cut, Reply::text("end")]);
+        let (tool, calls) = Recorder::tool("read", loose());
+
+        agent(&provider, vec![tool], dir.path())
+            .unwrap()
+            .run("go")
+            .await
+            .unwrap();
+
+        assert!(calls.lock().unwrap().is_empty());
+
+        let second = &provider.turns()[1];
+        let msg =
+            "Truncated by max_tokens before this call finished; send it again, smaller if needed";
+
+        assert_eq!(second.messages.len(), 3);
+        assert_eq!(
+            second.messages[2],
+            json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "a", "content": msg, "is_error": true },
+                { "type": "tool_result", "tool_use_id": "b", "content": msg, "is_error": true },
+                { "type": "text", "text": "Continue." },
+            ] })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_tool_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Reply::tool_use("a", "slow", json!({})),
+            Reply::text("ok"),
+        ]);
+        let mut agent = agent(&provider, vec![Box::new(Slow)], dir.path()).unwrap();
+
+        agent.tool_timeout = std::time::Duration::from_secs(5);
+        agent.run("go").await.unwrap();
+
+        let result = &results(&provider.turns()[1])[0];
+
+        assert_eq!(result["is_error"], true);
+        assert!(result["content"].as_str().unwrap().starts_with("TIMEOUT"));
+    }
+
+    #[tokio::test]
+    async fn panicking_tool_becomes_an_error_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ok, calls) = Recorder::tool("fine", loose());
+        let provider = ScriptedProvider::new(vec![
+            Reply::tool_uses(vec![
+                ("a".to_owned(), "boom".to_owned(), json!({})),
+                ("b".to_owned(), "fine".to_owned(), json!({})),
+            ]),
+            Reply::text("ok"),
+        ]);
+
+        agent(&provider, vec![Box::new(Boom), ok], dir.path())
+            .unwrap()
+            .run("go")
+            .await
+            .unwrap();
+
+        let out = results(&provider.turns()[1]);
+
+        assert_eq!(out[0]["is_error"], true);
+        assert!(out[0]["content"].as_str().unwrap().starts_with("PANIC"));
+        assert!(out[1].get("is_error").is_none());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn full_transcript_holds_only_new_messages_and_a_run_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Reply::tool_use("a", "read", json!({})),
+            Reply::text("end"),
+        ]);
+        let (tool, _) = Recorder::tool("read", loose());
+        let agent = agent(&provider, vec![tool], dir.path()).unwrap();
+
+        agent.run("one").await.unwrap();
+
+        let provider2 = ScriptedProvider::new(vec![Reply::text("again")]);
+        let agent2 = self::agent(&provider2, Vec::new(), dir.path()).unwrap();
+
+        agent2.run("two").await.unwrap();
+
+        let read = |name: &str| -> Vec<Value> {
+            std::fs::read_to_string(dir.path().join(name))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let full = read("scout.full.jsonl");
+        let meta = read("scout.jsonl");
+
+        assert_eq!(full.len(), 3);
+        assert!(full[0]["request"].get("system").is_some());
+        assert_eq!(
+            full[0]["request"]["new_messages"].as_array().unwrap().len(),
+            1
+        );
+        assert!(full[1]["request"].get("system").is_none());
+        // The assistant tool call and the user tool results since the first send
+        assert_eq!(
+            full[1]["request"]["new_messages"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(full[1]["request"]["new_messages"][0]["role"], "assistant");
+        assert!(full[2]["request"].get("system").is_some());
+        assert_eq!(full[0]["run_id"], full[1]["run_id"]);
+        assert_ne!(full[1]["run_id"], full[2]["run_id"]);
+        assert_eq!(meta[2]["run_id"], full[2]["run_id"]);
+
+        let sent = provider.turns();
+
+        assert_eq!(
+            meta[1]["messages_sha256"],
+            sha256_hex(&serde_json::to_vec(&sent[1].messages).unwrap())
+        );
+    }
+
+    #[test]
+    fn validator_handles_nullable_nested_anyof_and_extra_schema() {
+        let nullable = json!({ "type": ["string", "null"] });
+
+        assert!(validate(&nullable, &json!(null), "v").is_ok());
+        assert!(validate(&nullable, &json!("x"), "v").is_ok());
+        assert!(validate(&nullable, &json!(1), "v").is_err());
+        assert!(validate(&json!({ "type": "null" }), &json!(null), "v").is_ok());
+
+        let nested = json!({
+            "type": "object",
+            "required": ["a"],
+            "properties": { "a": {
+                "type": "object",
+                "required": ["b"],
+                "properties": { "b": { "type": "integer" } },
+                "additionalProperties": false,
+            } },
+        });
+
+        assert!(validate(&nested, &json!({ "a": { "b": 1 } }), "v").is_ok());
+        assert!(validate(&nested, &json!({ "a": {} }), "v").is_err());
+        assert!(validate(&nested, &json!({ "a": { "b": "x" } }), "v").is_err());
+        assert!(validate(&nested, &json!({ "a": { "b": 1, "c": 2 } }), "v").is_err());
+
+        let any = json!({ "anyOf": [{ "type": "string" }, { "type": "integer" }] });
+
+        assert!(validate(&any, &json!("x"), "v").is_ok());
+        assert!(validate(&any, &json!(2), "v").is_ok());
+        assert!(validate(&any, &json!(true), "v").is_err());
+
+        let extra = json!({ "type": "object", "additionalProperties": { "type": "string" } });
+
+        assert!(validate(&extra, &json!({ "k": "v" }), "v").is_ok());
+        assert!(validate(&extra, &json!({ "k": 1 }), "v").is_err());
+
+        assert!(validate(&json!({ "type": "integer" }), &json!(1.5), "v").is_err());
+        assert!(validate(&json!({ "type": "number" }), &json!(1), "v").is_ok());
+        assert!(validate(&json!({ "type": "blob" }), &json!(1), "v").is_err());
     }
 }

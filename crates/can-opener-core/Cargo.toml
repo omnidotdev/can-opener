@@ -27,7 +27,7 @@ tokio = { version = "1", features = ["rt", "macros", "time"] }
 url = "2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
 
 [lints]

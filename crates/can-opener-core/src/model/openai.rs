@@ -246,14 +246,25 @@ fn convert_assistant(blocks: &[Value], out: &mut Vec<Value>) {
     out.push(Value::Object(message));
 }
 
+fn image_part(block: &Value) -> Value {
+    let source = &block["source"];
+    let media_type = source["media_type"].as_str().unwrap_or_default();
+    let data = source["data"].as_str().unwrap_or_default();
+
+    json!({
+        "type": "image_url",
+        "image_url": { "url": format!("data:{media_type};base64,{data}") },
+    })
+}
+
 fn convert_user(blocks: &[Value], out: &mut Vec<Value>) {
+    // Tool messages carry text only, so tool result images ride along in the user message
     let mut parts = Vec::new();
-    let mut has_image = false;
 
     // Tool messages must directly follow the assistant tool calls, so they go first
     for block in blocks {
         if block["type"] == "tool_result" {
-            let mut content = tool_result_text(&block["content"]);
+            let mut content = tool_result_text(&block["content"], &mut parts);
 
             if block["is_error"] == true {
                 content = format!("ERROR: {content}");
@@ -272,17 +283,7 @@ fn convert_user(blocks: &[Value], out: &mut Vec<Value>) {
             Some("text") => {
                 parts.push(json!({ "type": "text", "text": block["text"] }));
             }
-            Some("image") => {
-                let source = &block["source"];
-                let media_type = source["media_type"].as_str().unwrap_or_default();
-                let data = source["data"].as_str().unwrap_or_default();
-
-                has_image = true;
-                parts.push(json!({
-                    "type": "image_url",
-                    "image_url": { "url": format!("data:{media_type};base64,{data}") },
-                }));
-            }
+            Some("image") => parts.push(image_part(block)),
             _ => {}
         }
     }
@@ -291,6 +292,7 @@ fn convert_user(blocks: &[Value], out: &mut Vec<Value>) {
         return;
     }
 
+    let has_image = parts.iter().any(|part| part["type"] == "image_url");
     let content = if has_image {
         Value::Array(parts)
     } else {
@@ -302,8 +304,8 @@ fn convert_user(blocks: &[Value], out: &mut Vec<Value>) {
     out.push(json!({ "role": "user", "content": content }));
 }
 
-/// Flatten tool result content to text, stringifying anything that is not a text block
-fn tool_result_text(content: &Value) -> String {
+/// Flatten tool result content to text, moving images into `images` and leaving a placeholder
+fn tool_result_text(content: &Value, images: &mut Vec<Value>) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
@@ -311,6 +313,10 @@ fn tool_result_text(content: &Value) -> String {
             .map(
                 |block| match (block["type"].as_str(), block["text"].as_str()) {
                     (Some("text"), Some(text)) => text.to_owned(),
+                    (Some("image"), _) => {
+                        images.push(image_part(block));
+                        "[image attached below]".to_owned()
+                    }
                     _ => block.to_string(),
                 },
             )
@@ -319,6 +325,27 @@ fn tool_result_text(content: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// A tool call id unused so far in the reply: missing ids become `call_<n>` and repeats get
+/// `-2`, `-3`, and so on
+fn unique_id(
+    id: Option<&str>,
+    index: usize,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    let base = id
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| format!("call_{index}"), str::to_owned);
+    let mut candidate = base.clone();
+    let mut n = 2;
+
+    while !seen.insert(candidate.clone()) {
+        candidate = format!("{base}-{n}");
+        n += 1;
+    }
+
+    candidate
 }
 
 fn parse_reply(response: &Value, model: &str) -> Result<Reply> {
@@ -337,11 +364,10 @@ fn parse_reply(response: &Value, model: &str) -> Result<Reply> {
     let calls = message["tool_calls"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let mut seen = std::collections::HashSet::new();
 
     for (index, call) in calls.iter().enumerate() {
-        let id = call["id"]
-            .as_str()
-            .map_or_else(|| format!("call_{index}"), str::to_owned);
+        let id = unique_id(call["id"].as_str(), index, &mut seen);
         let raw = call.pointer("/function/arguments").and_then(Value::as_str);
         // An empty argument string is a call with no arguments
         let input = match raw.map(str::trim) {
@@ -763,5 +789,138 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, Error::Api { status: 400, ref message } if message == "bad"));
+    }
+
+    #[tokio::test]
+    async fn truncated_call_history_converts_to_tool_messages_then_continue() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            completion(&json!({ "role": "assistant", "content": "ok" }), "stop"),
+        )
+        .await;
+
+        let note =
+            "Truncated by max_tokens before this call finished; send it again, smaller if needed";
+        let history = vec![
+            user("go"),
+            json!({ "role": "assistant", "content": [
+                { "type": "text", "text": "so far" },
+                { "type": "tool_use", "id": "a", "name": "read", "input": {} },
+                { "type": "tool_use", "id": "b", "name": "read", "input": {} },
+            ] }),
+            json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "a", "content": note, "is_error": true },
+                { "type": "tool_result", "tool_use_id": "b", "content": note, "is_error": true },
+                { "type": "text", "text": "Continue." },
+            ] }),
+        ];
+
+        client(&server, &Credentials::None)
+            .send(&turn(history))
+            .await
+            .unwrap();
+
+        let messages = sent_body(&server).await["messages"].clone();
+        let roles: Vec<&str> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "tool", "user"]
+        );
+        assert_eq!(messages[3]["tool_call_id"], "a");
+        assert_eq!(messages[3]["content"], format!("ERROR: {note}"));
+        assert_eq!(messages[4]["tool_call_id"], "b");
+        assert_eq!(
+            messages[5],
+            json!({ "role": "user", "content": "Continue." })
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_result_images_move_to_the_following_user_message() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            completion(&json!({ "role": "assistant", "content": "ok" }), "stop"),
+        )
+        .await;
+
+        let history = vec![
+            user("go"),
+            json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "a", "name": "shot", "input": {} },
+            ] }),
+            json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "a", "content": [
+                    { "type": "text", "text": "captured" },
+                    { "type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "QUJD",
+                    } },
+                ] },
+                { "type": "text", "text": "what is it" },
+            ] }),
+        ];
+
+        client(&server, &Credentials::None)
+            .send(&turn(history))
+            .await
+            .unwrap();
+
+        let messages = sent_body(&server).await["messages"].clone();
+
+        assert_eq!(
+            messages[3],
+            json!({ "role": "tool", "tool_call_id": "a",
+                    "content": "captured\n\n[image attached below]" })
+        );
+        assert_eq!(
+            messages[4],
+            json!({ "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,QUJD" } },
+                { "type": "text", "text": "what is it" },
+            ] })
+        );
+        assert_eq!(messages.as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_missing_tool_call_ids_are_made_unique() {
+        let server = MockServer::start().await;
+        let call = |id: Value, args: &str| json!({ "id": id, "type": "function", "function": { "name": "r", "arguments": args } });
+        serve(
+            &server,
+            completion(
+                &json!({ "role": "assistant", "tool_calls": [
+                    call(json!("c"), "{}"),
+                    call(json!("c"), "{"),
+                    call(json!("c"), "{}"),
+                    call(Value::Null, "{}"),
+                ] }),
+                "tool_calls",
+            ),
+        )
+        .await;
+
+        let reply = client(&server, &Credentials::None)
+            .send(&turn(vec![user("go")]))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = reply
+            .content
+            .iter()
+            .map(|b| b["id"].as_str().unwrap())
+            .collect();
+
+        assert_eq!(ids, ["c", "c-2", "c-3", "call_3"]);
+        assert_eq!(
+            reply.invalid_tool_inputs,
+            [("c-2".to_owned(), "{".to_owned())]
+        );
     }
 }
