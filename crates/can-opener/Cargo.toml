@@ -1,0 +1,27 @@
+[package]
+name = "can-opener"
+description = "Pop the lid on closed source"
+keywords = ["cli", "open-source", "foss", "licensing", "compliance"]
+categories = ["command-line-utilities", "development-tools"]
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "can-opener"
+path = "src/main.rs"
+
+[dependencies]
+can-opener-core.workspace = true
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+cargo-husky = { version = "1", default-features = false, features = ["precommit-hook", "run-cargo-fmt", "run-cargo-clippy", "run-cargo-test"] }
+
+[lints]
+workspace = true
