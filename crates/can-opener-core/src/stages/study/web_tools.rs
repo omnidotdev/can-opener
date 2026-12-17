@@ -58,9 +58,33 @@ const NAV_INTERVAL: Duration = Duration::from_secs(1);
 ///
 /// `logout` is blocked too: a visitor has no session to end, and logout links can change state.
 /// Spelled-out pairs such as `sign-in` and `log-in` are matched by joining adjacent words
-const BLOCKED_SEGMENTS: [&str; 14] = [
-    "login", "signin", "signup", "register", "auth", "oauth", "sso", "checkout", "billing",
-    "payment", "account", "password", "reset", "logout",
+const BLOCKED_SEGMENTS: [&str; 26] = [
+    "login",
+    "signin",
+    "signup",
+    "register",
+    "auth",
+    "oauth",
+    "oauth2",
+    "sso",
+    "checkout",
+    "billing",
+    "payment",
+    "account",
+    "accounts",
+    "password",
+    "reset",
+    "logout",
+    "sessions",
+    "session",
+    "authorize",
+    "authorization",
+    "saml",
+    "openid",
+    "oidc",
+    "mfa",
+    "2fa",
+    "otp",
 ];
 
 const LOGIN_NOTE: &str = "logged-in study is not supported in this version; note anything behind \
@@ -424,11 +448,16 @@ fn redact_part(raw: &str) -> String {
     }
 }
 
-/// Whether a path is a GraphQL endpoint, whose request and response bodies are never described
-fn is_graphql(url: &Url) -> bool {
-    url.path()
-        .split('/')
-        .any(|segment| segment.to_ascii_lowercase().starts_with("graphql"))
+/// Whether a request is a GraphQL call, whose request and response bodies are never described
+///
+/// A path segment starting with `graphql` or equal to `gql` marks an endpoint, and `body` is set
+/// when the browser saw a POST JSON body that looks like an operation
+fn is_graphql(url: &Url, body: bool) -> bool {
+    body || url.path().split('/').any(|segment| {
+        let segment = segment.to_ascii_lowercase();
+
+        segment.starts_with("graphql") || segment == "gql"
+    })
 }
 
 /// `METHOD /path?key1&key2 -> status`, with query values dropped and identifiers in the path
@@ -794,7 +823,13 @@ impl Tool for Click {
             Err(message) => return ToolOutput::Error(message),
         };
 
-        let submit_like = element.is_submit || element.submit_like;
+        // A link that runs script or goes nowhere can submit a login from its click handler
+        let script_link = element.href.as_deref().is_some_and(|href| {
+            let href = href.trim().to_ascii_lowercase();
+
+            href.is_empty() || href.starts_with("javascript:")
+        });
+        let submit_like = element.is_submit || element.submit_like || script_link;
 
         // Logins are refused even when the form is built without a form element, so any
         // submit-like control is off limits on a page that shows a password field
@@ -1011,7 +1046,7 @@ impl Tool for NetworkLog {
             out.push_str(&describe_request(record, &url));
 
             // GraphQL operations carry names and variables, so only the fact of the call is kept
-            if is_graphql(&url) {
+            if is_graphql(&url, record.graphql) {
                 out.push_str(" graphql\n");
 
                 continue;
@@ -1062,7 +1097,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        NavGuard, Tool, ToolOutput, blocked_segment, json_shape, sensitive_field, web_tools_paced,
+        NavGuard, Tool, ToolOutput, blocked_segment, is_graphql, json_shape, sensitive_field,
+        web_tools_paced,
     };
     use crate::agent::Agent;
     use crate::model::mock::ScriptedProvider;
@@ -1123,6 +1159,18 @@ mod tests {
             "https://e.com/users/register",
             "https://e.com/auth/callback",
             "https://e.com/oauth/authorize",
+            "https://e.com/oauth2/token",
+            "https://e.com/accounts/me",
+            "https://e.com/sessions/new",
+            "https://e.com/session",
+            "https://e.com/connect/authorize",
+            "https://e.com/authorization",
+            "https://e.com/saml/acs",
+            "https://e.com/.well-known/openid-configuration",
+            "https://e.com/oidc/cb",
+            "https://e.com/mfa",
+            "https://e.com/2fa/verify",
+            "https://e.com/otp",
             "https://e.com/sso",
             "https://e.com/checkout/step1",
             "https://e.com/settings/billing",
@@ -1158,6 +1206,10 @@ mod tests {
             "https://e.com/",
             "https://e.com/pricing",
             "https://e.com/docs/authors",
+            "https://e.com/authority",
+            "https://e.com/sessionize",
+            "https://e.com/otpion",
+            "https://e.com/author/jo",
             "https://e.com/features/logins-explained-not",
             "https://e.com/blog?next=/login",
         ] {
@@ -1847,6 +1899,7 @@ mod tests {
                 body: Some(
                     r#"{"items":[{"id":1,"title":"private title"}],"next":null}"#.to_owned(),
                 ),
+                graphql: false,
             },
             NetRecord {
                 method: "POST".to_owned(),
@@ -1854,6 +1907,7 @@ mod tests {
                 status: 204,
                 mime: String::new(),
                 body: None,
+                graphql: false,
             },
             NetRecord {
                 method: "GET".to_owned(),
@@ -1861,6 +1915,7 @@ mod tests {
                 status: 200,
                 mime: "text/plain; charset=utf-8".to_owned(),
                 body: None,
+                graphql: false,
             },
         ] {
             site.session.queue_net(record);
@@ -1889,6 +1944,7 @@ mod tests {
             status,
             mime: mime.to_owned(),
             body: body.map(str::to_owned),
+            graphql: false,
         }
     }
 
@@ -1995,6 +2051,60 @@ mod tests {
         assert!(out.contains("POST /graphql -> 200 graphql"), "{out}");
         assert!(!out.contains("viewerSecretField"), "{out}");
         assert!(!out.contains("leak"), "{out}");
+    }
+
+    #[test]
+    fn gql_and_graphql_paths_are_opaque() {
+        for (path, body) in [
+            ("https://e.com/graphql", false),
+            ("https://e.com/v1/GraphQL/batch", false),
+            ("https://e.com/gql", false),
+            ("https://e.com/api/gql/", false),
+            ("https://e.com/api/x", true),
+        ] {
+            assert!(is_graphql(&url(path), body), "{path}");
+        }
+
+        assert!(!is_graphql(&url("https://e.com/api/gqlx"), false));
+        assert!(!is_graphql(&url("https://e.com/api/x"), false));
+    }
+
+    #[tokio::test]
+    async fn script_links_are_refused_on_a_page_with_a_password_field() {
+        let site = site(|base| {
+            let link = |index: usize, href: &str, password: bool| ElementInfo {
+                ref_id: format!("e{index}"),
+                tag: "a".to_owned(),
+                href: Some(href.to_owned()),
+                page_has_password: password,
+                ..ElementInfo::default()
+            };
+
+            vec![(
+                format!("{base}/"),
+                page(
+                    "form",
+                    vec![
+                        link(0, "javascript:void(0)", true),
+                        link(1, "javascript:void(0)", false),
+                    ],
+                ),
+            )]
+        })
+        .await;
+
+        site.call("navigate", json!({ "url": "/" })).await;
+
+        let refused = site.call("click", json!({ "ref": "e0" })).await;
+
+        assert!(
+            matches!(refused, ToolOutput::Error(ref m) if m.contains("password")),
+            "{refused:?}"
+        );
+        assert!(!matches!(
+            site.call("click", json!({ "ref": "e1" })).await,
+            ToolOutput::Error(ref m) if m.contains("password")
+        ));
     }
 
     #[tokio::test]

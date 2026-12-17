@@ -5,7 +5,7 @@
 //! allows everything. The rule evaluator is Scout's
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
@@ -27,11 +27,22 @@ enum Robots {
     Rules(String),
 }
 
+/// One origin's slot, locked only while that origin's robots.txt is being fetched
+type Slot = Arc<Mutex<Option<Robots>>>;
+
+/// What one fetch attempt learned
+enum Fetched {
+    /// An answer that holds until the cache is dropped
+    Definitive(Robots),
+    /// A network error, timeout, or server error, which may pass
+    Transient,
+}
+
 /// robots.txt answers per origin; clones share one cache
 #[derive(Clone)]
 pub struct RobotsCache {
     client: reqwest::Client,
-    cache: Arc<Mutex<HashMap<String, Robots>>>,
+    slots: Arc<StdMutex<HashMap<String, Slot>>>,
 }
 
 /// HTTP client for logged-out fetches during web study
@@ -56,7 +67,7 @@ impl RobotsCache {
     pub fn new(client: reqwest::Client) -> Self {
         Self {
             client,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -71,13 +82,29 @@ impl RobotsCache {
             host,
             url.port_or_known_default().unwrap_or(0)
         );
-        let mut cache = self.cache.lock().await;
+        let slot = {
+            let Ok(mut slots) = self.slots.lock() else {
+                return false;
+            };
 
-        if !cache.contains_key(&origin) {
-            let robots = self.fetch(url).await;
+            Arc::clone(slots.entry(origin).or_default())
+        };
+        // Only this origin waits on its own fetch, and a second caller reuses the first answer
+        let mut cached = slot.lock().await;
+        let robots = match cached.as_ref() {
+            Some(robots) => robots.clone(),
+            None => match self.fetch_with_retry(url).await {
+                Fetched::Definitive(robots) => {
+                    *cached = Some(robots.clone());
 
-            cache.insert(origin.clone(), robots);
-        }
+                    robots
+                }
+                // Stay out for this check, but ask again next time
+                Fetched::Transient => Robots::DenyAll,
+            },
+        };
+
+        drop(cached);
 
         let mut path = url.path().to_owned();
 
@@ -86,29 +113,39 @@ impl RobotsCache {
             path.push_str(query);
         }
 
-        match cache.get(&origin) {
-            Some(Robots::AllowAll) | None => true,
-            Some(Robots::DenyAll) => false,
-            Some(Robots::Rules(text)) => robots_allows(text, &path),
+        match robots {
+            Robots::AllowAll => true,
+            Robots::DenyAll => false,
+            Robots::Rules(text) => robots_allows(&text, &path),
         }
     }
 
-    async fn fetch(&self, url: &Url) -> Robots {
+    async fn fetch_with_retry(&self, url: &Url) -> Fetched {
+        match self.fetch(url).await {
+            Fetched::Transient => self.fetch(url).await,
+            done @ Fetched::Definitive(_) => done,
+        }
+    }
+
+    async fn fetch(&self, url: &Url) -> Fetched {
         let Ok(robots_url) = url.join("/robots.txt") else {
-            return Robots::DenyAll;
+            return Fetched::Definitive(Robots::DenyAll);
         };
-        // A network error, timeout, or refused redirect means robots.txt cannot be read, so stay out
-        let Ok(mut response) = self.client.get(robots_url).send().await else {
-            return Robots::DenyAll;
+        let mut response = match self.client.get(robots_url).send().await {
+            Ok(response) => response,
+            // A refused redirect (or a loop) will refuse again, so it is a lasting answer
+            Err(err) if err.is_redirect() => return Fetched::Definitive(Robots::DenyAll),
+            // A network error or timeout means robots.txt cannot be read, so stay out
+            Err(_) => return Fetched::Transient,
         };
         let status = response.status();
 
         if status.is_server_error() {
-            return Robots::DenyAll;
+            return Fetched::Transient;
         }
 
         if !status.is_success() {
-            return Robots::AllowAll;
+            return Fetched::Definitive(Robots::AllowAll);
         }
 
         let mut body = Vec::new();
@@ -120,15 +157,15 @@ impl RobotsCache {
 
                     if body.len() > MAX_ROBOTS_BYTES {
                         // An oversized robots.txt cannot be read in full, so stay out
-                        return Robots::DenyAll;
+                        return Fetched::Definitive(Robots::DenyAll);
                     }
                 }
                 Ok(None) => break,
-                Err(_) => return Robots::DenyAll,
+                Err(_) => return Fetched::Transient,
             }
         }
 
-        Robots::Rules(String::from_utf8_lossy(&body).into_owned())
+        Fetched::Definitive(Robots::Rules(String::from_utf8_lossy(&body).into_owned()))
     }
 }
 
@@ -194,6 +231,50 @@ mod tests {
 
         assert!(!robots.allows(&at(&broken, "/")).await);
         assert!(robots.allows(&at(&missing, "/anything")).await);
+    }
+
+    #[tokio::test]
+    async fn transient_failures_are_retried_and_not_cached() {
+        let server = MockServer::start().await;
+
+        Mock::given(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/robots.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("User-agent: *\nAllow: /\n"))
+            .mount(&server)
+            .await;
+
+        let robots = cache_for(&server);
+
+        // Both attempts of the first check hit the error, so it denies without caching
+        assert!(!robots.allows(&at(&server, "/")).await);
+        // The next check asks again and gets the real answer
+        assert!(robots.allows(&at(&server, "/")).await);
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_share_one_fetch() {
+        let server = MockServer::start().await;
+
+        Mock::given(path("/robots.txt"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("User-agent: *\nAllow: /\n")
+                    .set_delay(std::time::Duration::from_millis(100)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let robots = cache_for(&server);
+        let (ua, ub, uc) = (at(&server, "/a"), at(&server, "/b"), at(&server, "/c"));
+        let (a, b, c) = tokio::join!(robots.allows(&ua), robots.allows(&ub), robots.allows(&uc));
+
+        assert!(a && b && c);
     }
 
     #[tokio::test]

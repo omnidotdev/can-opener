@@ -13,7 +13,8 @@ use base64::Engine as _;
 use chromiumoxide::Page;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::fetch::{
-    ContinueRequestParams, EventRequestPaused, FailRequestParams,
+    ContinueRequestParams, EnableParams as FetchEnable, EventRequestPaused, FailRequestParams,
+    RequestPattern,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
     EnableParams as NetworkEnable, ErrorReason, EventLoadingFailed, EventLoadingFinished,
@@ -28,7 +29,7 @@ use chromiumoxide::listeners::EventStream;
 use chromiumoxide::page::ScreenshotParams;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -57,6 +58,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest the browser gets to exit by itself before it is killed
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Most response bodies read at once
+const MAX_BODY_READS: usize = 8;
+
 /// Longest the robots check for one document request may take
 const ROBOTS_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -77,8 +81,34 @@ const SNAPSHOT_JS: &str = r"(() => {
     const s = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
   };
-  const pageHasPassword = () =>
-    Array.from(document.querySelectorAll('input[type=password]')).some(visible);
+  // Walks open shadow roots and same-origin frames as well as the page itself
+  const findPassword = (root, depth) => {
+    if (depth > 6) return false;
+    for (const e of root.querySelectorAll('input[type=password]')) if (visible(e)) return true;
+    for (const e of root.querySelectorAll('*')) {
+      if (e.shadowRoot && findPassword(e.shadowRoot, depth + 1)) return true;
+      if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') {
+        try {
+          const inner = e.contentDocument;
+          if (inner && visible(e) && findPassword(inner, depth + 1)) return true;
+        } catch (_) {}
+      }
+    }
+    return false;
+  };
+  let passwordAt = -1000;
+  let passwordSeen = false;
+  const pageHasPassword = () => {
+    const now = performance.now();
+    if (now - passwordAt > 50) { passwordSeen = findPassword(document, 0); passwordAt = performance.now(); }
+    return passwordSeen;
+  };
+  // A link that goes nowhere can still submit a login through its click handler
+  const scriptLink = (e) => {
+    if (e.tagName.toLowerCase() !== 'a') return false;
+    const raw = (e.getAttribute('href') || '').trim().toLowerCase();
+    return raw === '' || raw === '#' || raw.startsWith('javascript:');
+  };
   const action = (e, form) => {
     const raw = e.hasAttribute('formaction') ? e.getAttribute('formaction')
       : (form && form.hasAttribute('action') ? form.getAttribute('action') : null);
@@ -92,6 +122,7 @@ const SNAPSHOT_JS: &str = r"(() => {
     const submit = !!form && ((tag === 'button' && (type === '' || type === 'submit')) ||
       (tag === 'input' && (type === 'submit' || type === 'image')));
     const submitLike = tag === 'button' || e.getAttribute('role') === 'button' || !!form ||
+      scriptLink(e) ||
       (tag === 'input' && ['submit', 'image', 'button'].includes(type));
     return {
       ref: 'e' + i, tag, type: type || null,
@@ -197,6 +228,8 @@ pub struct NetRecord {
     pub mime: String,
     /// Response body, kept only for JSON of a readable size
     pub body: Option<String>,
+    /// The request body looked like a GraphQL operation
+    pub graphql: bool,
 }
 
 /// What a navigation ended on
@@ -292,6 +325,58 @@ pub fn save_asset(dir: &Path, mime: &str, bytes: &[u8]) -> Result<Option<PathBuf
     Ok(Some(path))
 }
 
+/// Whether a request body looks like a GraphQL operation: a POST of JSON with a top-level
+/// `query` string that starts with `query`, `mutation`, `subscription`, or `{`
+///
+/// A POST body the browser did not hand over (too large) counts as GraphQL too, so nothing
+/// about it is described
+fn request_is_graphql(request: &chromiumoxide::cdp::browser_protocol::network::Request) -> bool {
+    if !request.method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+
+    let Some(entries) = request.post_data_entries.as_ref().filter(|e| !e.is_empty()) else {
+        return request.has_post_data == Some(true);
+    };
+    let mut bytes = Vec::new();
+
+    for entry in entries {
+        let Some(chunk) = &entry.bytes else {
+            return true;
+        };
+        let Ok(decoded) =
+            base64::engine::general_purpose::STANDARD.decode(AsRef::<str>::as_ref(chunk))
+        else {
+            return false;
+        };
+
+        bytes.extend_from_slice(&decoded);
+    }
+
+    graphql_body(&bytes)
+}
+
+fn graphql_body(bytes: &[u8]) -> bool {
+    let operation = |value: &serde_json::Value| {
+        value
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|query| {
+                let query = query.trim_start();
+
+                ["query", "mutation", "subscription", "{"]
+                    .iter()
+                    .any(|start| query.starts_with(start))
+            })
+    };
+
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(serde_json::Value::Array(items)) => items.iter().any(operation),
+        Ok(value) => operation(&value),
+        Err(_) => false,
+    }
+}
+
 /// The browser binary named by the `CHROME` variable, if one is set
 fn chrome_override(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
@@ -327,6 +412,7 @@ struct Pending {
     kind: Option<ResourceType>,
     status: u16,
     mime: String,
+    graphql: bool,
 }
 
 /// Headless Chromium confined by a [`NavGuard`]
@@ -438,6 +524,25 @@ impl ChromiumSession {
         }
     }
 
+    /// Narrow the interception the handler enabled for every request (its pattern is fixed) down
+    /// to documents, the only requests that are judged
+    async fn judge_documents_only(
+        page: &Page,
+    ) -> std::result::Result<(), chromiumoxide::error::CdpError> {
+        page.execute(
+            FetchEnable::builder()
+                .pattern(
+                    RequestPattern::builder()
+                        .url_pattern("*")
+                        .resource_type(ResourceType::Document)
+                        .build(),
+                )
+                .build(),
+        )
+        .await
+        .map(|_| ())
+    }
+
     async fn setup(
         browser: &Browser,
         guard: Arc<NavGuard>,
@@ -452,6 +557,8 @@ impl ChromiumSession {
 
         page.execute(NetworkEnable::default()).await.map_err(cdp)?;
         page.evaluate_on_new_document(INIT_JS).await.map_err(cdp)?;
+
+        Self::judge_documents_only(&page).await.map_err(cdp)?;
 
         let mut paused = page
             .event_listener::<EventRequestPaused>()
@@ -525,7 +632,17 @@ impl ChromiumSession {
                     };
 
                     if answered.is_err() {
-                        errors.fetch_add(1, Ordering::Relaxed);
+                        // Never leave a request paused, so fall back to refusing it once
+                        let retried = gate
+                            .execute(FailRequestParams::new(
+                                event.request_id.clone(),
+                                ErrorReason::BlockedByClient,
+                            ))
+                            .await;
+
+                        if retried.is_err() {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 });
             }
@@ -566,6 +683,7 @@ impl ChromiumSession {
         let net = Arc::new(StdMutex::new(NetState::default()));
         let state = Arc::clone(&net);
         let reader = page.clone();
+        let permits = Arc::new(Semaphore::new(MAX_BODY_READS));
 
         tasks.push(tokio::spawn(async move {
             loop {
@@ -580,6 +698,7 @@ impl ChromiumSession {
                                 kind: event.r#type.clone(),
                                 status: 0,
                                 mime: String::new(),
+                                graphql: request_is_graphql(&event.request),
                             });
                         }
                     }
@@ -595,7 +714,21 @@ impl ChromiumSession {
                         let pending = state.lock().ok().and_then(|mut s| s.pending.remove(&event.request_id));
 
                         if let Some(pending) = pending {
-                            Self::on_finished(&reader, &state, &guard, &assets_dir, &event.request_id, pending).await;
+                            // Reading a body can be slow, so it runs beside the event loop with a cap on how many run at once
+                            let reader = reader.clone();
+                            let state = Arc::clone(&state);
+                            let guard = Arc::clone(&guard);
+                            let assets_dir = assets_dir.clone();
+                            let permits = Arc::clone(&permits);
+                            let request_id = event.request_id.clone();
+
+                            tokio::spawn(async move {
+                                let Ok(_permit) = permits.acquire_owned().await else {
+                                    return;
+                                };
+
+                                Self::on_finished(&reader, &state, &guard, &assets_dir, &request_id, pending).await;
+                            });
                         }
                     }
                     Some(event) = failed.next() => {
@@ -740,6 +873,7 @@ impl ChromiumSession {
                 status: pending.status,
                 mime: pending.mime,
                 body,
+                graphql: pending.graphql,
             });
         }
     }
@@ -1189,6 +1323,30 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn graphql_bodies_are_recognised() {
+        use super::graphql_body;
+
+        for yes in [
+            r#"{"query":"query A { a }"}"#,
+            r#"{"query":"  mutation M { m }","variables":{}}"#,
+            r#"{"query":"{ viewer { id } }"}"#,
+            r#"[{"query":"query A { a }"}]"#,
+        ] {
+            assert!(graphql_body(yes.as_bytes()), "{yes}");
+        }
+
+        for no in [
+            r#"{"q":"query A"}"#,
+            r#"{"query":"cats"}"#,
+            r#"{"query":3}"#,
+            "not json",
+            r#"["x"]"#,
+        ] {
+            assert!(!graphql_body(no.as_bytes()), "{no}");
+        }
+    }
+
     use super::{chrome_override, image_extension, parse_ref, save_asset};
 
     #[test]
