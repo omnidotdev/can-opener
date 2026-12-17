@@ -13,18 +13,23 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-regex = "1"
 async-trait = "0.1"
 directories = "6"
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ignore = "0.4"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_norway = "0.9"
 sha2 = "0.11"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
+toml = "1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "process"] }
 url = "2"
 
 [dev-dependencies]
