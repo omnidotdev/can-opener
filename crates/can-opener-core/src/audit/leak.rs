@@ -11,10 +11,10 @@
 //! any separator form, so `can-opener` also catches `can opener`, `CanOpener`, `can_opener`,
 //! `canopener`, and `Can.Opener`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use regex::{Regex, RegexBuilder};
 
@@ -66,12 +66,28 @@ const EXACT_LIMIT: usize = 4_000_000;
 /// Base of the rolling window hash
 const BASE: u64 = 0x0100_0000_01b3;
 
-/// Folders left out of the corpus
-const EXCLUDED_DIRS: [&str; 6] = ["node_modules", "vendor", "target", "dist", "build", ".git"];
+/// Folders left out of the corpus at any depth
+const EXCLUDED_ANYWHERE: [&str; 2] = ["node_modules", ".git"];
+
+/// Folders left out of the corpus only at the corpus root, since deeper they may hold source
+/// (`src/build`, `lib/vendor`)
+const EXCLUDED_AT_ROOT: [&str; 4] = ["vendor", "target", "dist", "build"];
 
 /// File name prefixes (lowercase) left out of the corpus: license and notice texts are shared
-/// boilerplate, not the original's expression
+/// boilerplate, not the original's expression. A file matches when its stem is the prefix or the
+/// prefix is followed by a non-letter, and its extension is one of [`EXCLUDED_PREFIX_EXTENSIONS`]
+/// or absent
 const EXCLUDED_PREFIXES: [&str; 4] = ["license", "copying", "notice", "changelog"];
+
+/// Extensions (lowercase) a prefix-excluded file may have
+const EXCLUDED_PREFIX_EXTENSIONS: [&str; 3] = ["md", "txt", "rst"];
+
+/// Extensions (lowercase) of files that bundlers minify; only these are dropped for a very long
+/// line, so prose with a long paragraph line is still compared
+const MINIFIABLE_EXTENSIONS: [&str; 7] = ["js", "mjs", "cjs", "css", "json", "map", "svg"];
+
+/// Shortest joined name (in characters) that is also matched inside longer identifiers
+const MIN_SQUASH_NAME: usize = 6;
 
 /// Lockfile names (lowercase) left out of the corpus
 const EXCLUDED_FILES: [&str; 5] = [
@@ -309,11 +325,15 @@ pub struct Coverage {
     pub skipped_unreadable: usize,
     /// Files skipped by name: license and notice texts, changelogs, lockfiles, minified bundles
     pub skipped_excluded: usize,
-    /// Files skipped for a line over the minified limit
+    /// Files skipped for a line over the minified limit (minifiable file types only)
     pub skipped_minified: usize,
     /// Folders skipped by name, such as `node_modules`
     pub excluded_dirs: usize,
-    /// Files skipped because the total size cap was reached
+    /// Bytes of files inside each skipped folder, by folder path relative to the corpus root
+    #[serde(default)]
+    pub excluded_dir_bytes: BTreeMap<String, u64>,
+    /// Files that would otherwise have been compared but were skipped because the total size
+    /// cap was reached
     pub skipped_cap: usize,
     /// Whether the total size cap trimmed the corpus
     pub cap_reached: bool,
@@ -651,31 +671,63 @@ pub fn longest_common_run(a: &str, b: &str) -> usize {
     best
 }
 
-/// Cut `text` to the excerpt limit on a character boundary, with newlines flattened
-fn excerpt(text: &str) -> String {
+/// `text` with control characters (newlines included) flattened to spaces and the ends trimmed
+fn flatten(text: &str) -> String {
     let flat: String = text
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    let flat = flat.trim();
 
-    flat.chars().take(MAX_EXCERPT).collect()
+    flat.trim().to_owned()
 }
 
-/// A short stretch of `text` around the byte range `start..end`; with `replacement`, the range
-/// itself is replaced by it
-fn context(text: &str, start: usize, end: usize, replacement: Option<&str>) -> String {
-    let before: String = text[..start]
-        .chars()
-        .rev()
-        .take(CONTEXT_CHARS)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let after: String = text[end..].chars().take(CONTEXT_CHARS).collect();
+/// Cut `text` to the excerpt limit on a character boundary, with newlines flattened
+///
+/// Redact names before cutting: a cut can split a name and leave a fragment no later redaction
+/// would recognize
+fn excerpt(text: &str) -> String {
+    flatten(text).chars().take(MAX_EXCERPT).collect()
+}
 
-    excerpt(&format!(
+/// A short stretch of `text` around the byte range `start..end`, flattened but not yet cut to
+/// the excerpt limit; with `replacement`, the range itself is replaced by it
+///
+/// A word cut in half by the edge of the stretch is dropped, so a name is never left as a
+/// fragment
+fn context(text: &str, start: usize, end: usize, replacement: Option<&str>) -> String {
+    let head = &text[..start];
+    let from = head
+        .char_indices()
+        .rev()
+        .nth(CONTEXT_CHARS.saturating_sub(1))
+        .map_or(0, |(at, _)| at);
+    let mut before = &head[from..];
+
+    if from > 0
+        && before.chars().next().is_some_and(char::is_alphanumeric)
+        && head[..from]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    {
+        before = before.trim_start_matches(char::is_alphanumeric);
+    }
+
+    let tail = &text[end..];
+    let to = tail
+        .char_indices()
+        .nth(CONTEXT_CHARS)
+        .map_or(tail.len(), |(at, _)| at);
+    let mut after = &tail[..to];
+
+    if to < tail.len()
+        && after.chars().next_back().is_some_and(char::is_alphanumeric)
+        && tail[to..].chars().next().is_some_and(char::is_alphanumeric)
+    {
+        after = after.trim_end_matches(char::is_alphanumeric);
+    }
+
+    flatten(&format!(
         "{before}{}{after}",
         replacement.unwrap_or_else(|| &text[start..end])
     ))
@@ -695,7 +747,7 @@ fn code_blocks(text: &str) -> Vec<String> {
                 if seen.marker == opened.marker && seen.length >= opened.length && blank =>
             {
                 if *count > MAX_FENCE_LINES {
-                    found.push(excerpt(first));
+                    found.push(flatten(first));
                 }
 
                 open = None;
@@ -714,7 +766,7 @@ fn code_blocks(text: &str) -> Vec<String> {
     if let Some((_, count, first)) = open
         && count > MAX_FENCE_LINES
     {
-        found.push(excerpt(&first));
+        found.push(flatten(&first));
     }
 
     found
@@ -797,8 +849,108 @@ fn find_names(doc: &Doc, lower: &[String], joined: &str) -> Vec<(usize, usize)> 
     found
 }
 
-fn find_name(doc: &Doc, lower: &[String], joined: &str) -> Option<(usize, usize)> {
-    find_names(doc, lower, joined).into_iter().next()
+/// Lowercase alphanumeric text squashed together, each character with the byte range it came
+/// from and whether it begins a word (the first letter of a token or a camelCase hump)
+struct Squashed {
+    chars: Vec<char>,
+    spans: Vec<(usize, usize)>,
+    starts: Vec<bool>,
+}
+
+impl Squashed {
+    fn new(text: &str) -> Self {
+        let mut squashed = Self {
+            chars: Vec::new(),
+            spans: Vec::new(),
+            starts: Vec::new(),
+        };
+        let mut previous: Option<char> = None;
+
+        for (index, ch) in text.char_indices() {
+            if ch.is_alphanumeric() {
+                let word_start = previous.is_none_or(|prev| !prev.is_alphanumeric())
+                    || (ch.is_uppercase() && previous.is_some_and(char::is_lowercase));
+
+                for (nth, lower) in ch.to_lowercase().enumerate() {
+                    squashed.chars.push(lower);
+                    squashed.spans.push((index, index + ch.len_utf8()));
+                    squashed.starts.push(word_start && nth == 0);
+                }
+            }
+
+            previous = Some(ch);
+        }
+
+        squashed
+    }
+}
+
+/// Where `joined` appears inside the squashed text, starting at a word start so `scan opener`
+/// does not hide `can opener`; an identifier that runs on past the name (`QuillnibClient`,
+/// `Quillnibs`) is covered to its end. Byte ranges, left to right, without overlap
+fn find_squashed(text: &str, squashed: &Squashed, joined: &str) -> Vec<(usize, usize)> {
+    let needle: Vec<char> = joined.chars().collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+
+    while !needle.is_empty() && at + needle.len() <= squashed.chars.len() {
+        if squashed.starts[at] && squashed.chars[at..].starts_with(&needle) {
+            let last = at + needle.len() - 1;
+            let mut end = squashed.spans[last].1;
+
+            end += text[end..]
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric())
+                .map(char::len_utf8)
+                .sum::<usize>();
+            found.push((squashed.spans[at].0, end));
+
+            // Skip every squashed char inside the covered range
+            while at < squashed.chars.len() && squashed.spans[at].0 < end {
+                at += 1;
+            }
+        } else {
+            at += 1;
+        }
+    }
+
+    found
+}
+
+/// Whether a joined name is distinctive enough to be matched inside longer identifiers: long
+/// enough and not a common word
+fn is_distinctive(joined: &str) -> bool {
+    joined.chars().count() >= MIN_SQUASH_NAME && !GENERIC.contains(&joined)
+}
+
+/// Every place a hard name appears in `text`: as whole tokens in any separator form and, for a
+/// distinctive name, also inside longer identifiers. Byte ranges sorted left to right with
+/// overlaps merged
+fn name_ranges(
+    text: &str,
+    doc: &Doc,
+    lower: &[String],
+    squashed: &Squashed,
+    joined: &str,
+) -> Vec<(usize, usize)> {
+    let mut ranges = find_names(doc, lower, joined);
+
+    if is_distinctive(joined) {
+        ranges.extend(find_squashed(text, squashed, joined));
+    }
+
+    ranges.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+
+    merged
 }
 
 /// `text` with every forbidden name and canary replaced by a placeholder
@@ -807,9 +959,10 @@ fn redact(text: &str, hard: &[String], canaries: &[Regex]) -> String {
     let lower: Vec<String> = (0..doc.tokens.len())
         .map(|at| doc.word(at).to_lowercase())
         .collect();
+    let squashed = Squashed::new(text);
     let mut ranges: Vec<(usize, usize, &str)> = hard
         .iter()
-        .flat_map(|joined| find_names(&doc, &lower, joined))
+        .flat_map(|joined| name_ranges(text, &doc, &lower, &squashed, joined))
         .map(|(start, end)| (start, end, "[name]"))
         .collect();
 
@@ -825,12 +978,16 @@ fn redact(text: &str, hard: &[String], canaries: &[Regex]) -> String {
     let mut at = 0;
 
     for (start, end, label) in ranges {
-        if start < at {
+        if end <= at {
             continue;
         }
 
-        out.push_str(&text[at..start]);
-        out.push_str(label);
+        // A range that starts inside the previous one is already covered up to `at`
+        if start >= at {
+            out.push_str(&text[at..start]);
+            out.push_str(label);
+        }
+
         at = end;
     }
 
@@ -849,6 +1006,20 @@ fn substring_pattern(text: &str) -> Option<Regex> {
         .case_insensitive(true)
         .build()
         .ok()
+}
+
+/// Redact names and markers from every finding's excerpt, then cut it to the excerpt limit
+///
+/// A finding shows spec text, which may hold a name; the agent that gets the finding must never
+/// be handed the name again. Redact first and cut after, so a cut cannot split a name
+fn finish_excerpts(checks: &mut SpecChecks, hard: &[String], canaries: &[Regex]) {
+    for finding in &mut checks.findings {
+        finding.excerpt = excerpt(&redact(&finding.excerpt, hard, canaries));
+    }
+
+    for flag in &mut checks.flags {
+        flag.excerpt = excerpt(&flag.excerpt);
+    }
 }
 
 /// Check a spec and its reviewer notes against the study material, the forbidden names, and the
@@ -931,20 +1102,24 @@ pub fn check_spec(
             checks.findings.push(LeakFinding {
                 file: (*file).to_owned(),
                 kind: LeakKind::SharedText,
-                excerpt: excerpt(&format!(
+                excerpt: format!(
                     "{} tokens: {}",
                     run.len,
                     &content[doc.tokens[run.start].start..shown_end]
-                )),
+                ),
             });
         }
 
         let lower: Vec<String> = (0..doc.tokens.len())
             .map(|at| doc.word(at).to_lowercase())
             .collect();
+        let squashed = Squashed::new(content);
 
         for joined in &hard {
-            if let Some((start, end)) = find_name(doc, &lower, joined) {
+            if let Some((start, end)) = name_ranges(content, doc, &lower, &squashed, joined)
+                .into_iter()
+                .next()
+            {
                 checks.findings.push(LeakFinding {
                     file: (*file).to_owned(),
                     kind: LeakKind::Name,
@@ -956,7 +1131,7 @@ pub fn check_spec(
         // The notes are for a person already, so a generic word there needs no flag
         if *file != REVIEW_FILE {
             for joined in &soft {
-                if let Some((start, end)) = find_name(doc, &lower, joined) {
+                if let Some((start, end)) = find_names(doc, &lower, joined).into_iter().next() {
                     checks.flags.push(LeakFinding {
                         file: (*file).to_owned(),
                         kind: LeakKind::Name,
@@ -977,11 +1152,7 @@ pub fn check_spec(
         }
     }
 
-    // A finding shows spec text, which may hold a name; the agent that gets the finding must
-    // never be handed the name again
-    for finding in &mut checks.findings {
-        finding.excerpt = excerpt(&redact(&finding.excerpt, &hard, &canary_patterns));
-    }
+    finish_excerpts(&mut checks, &hard, &canary_patterns);
 
     checks
 }
@@ -1035,11 +1206,16 @@ pub fn count_kinds(findings: &[LeakFinding]) -> String {
 /// Covers the target's display name, repo owner and name for repositories, the domain and its
 /// registrable label for web apps, package names from the root manifests of a repository, and
 /// `extra_forbidden_names`. Names too short to be distinctive are skipped, duplicates (in any
-/// separator form) are dropped, and `allowed_names` are exempt. A name that is a single common
+/// separator form) are dropped, and `allowed_names` are exempt, except that the target's own
+/// display name and repo name can never be exempted. A name that is a single common
 /// word (see `GENERIC`) goes to [`ForbiddenNames::flag`]: a match is flagged for a person
 /// instead of failing the check. Every other name is in [`ForbiddenNames::hard`]
-#[must_use]
-pub fn forbidden_names(run: &Run) -> ForbiddenNames {
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Config`] when `allowed_names` exempts the target's display name or
+/// repo name, the names that identify the original most
+pub fn forbidden_names(run: &Run) -> Result<ForbiddenNames> {
     let allowed: Vec<String> = run
         .state
         .options
@@ -1047,6 +1223,27 @@ pub fn forbidden_names(run: &Run) -> ForbiddenNames {
         .iter()
         .map(|name| name_tokens(name).concat())
         .collect();
+    let own = run.state.target.display_name();
+    let mut identifying = vec![name_tokens(&own).concat()];
+
+    if let Target::Repo { location } = &run.state.target {
+        identifying.extend(
+            owner_and_repo(location)
+                .first()
+                .map(|repo| name_tokens(repo).concat()),
+        );
+    }
+
+    if let Some(refused) = run.state.options.allowed_names.iter().find(|name| {
+        let joined = name_tokens(name).concat();
+
+        !joined.is_empty() && identifying.contains(&joined)
+    }) {
+        return Err(crate::Error::Config(format!(
+            "allowed_names cannot exempt `{refused}`: it is the original's own display name or \
+             repo name, the most identifying name there is, and the clean spec must never carry it"
+        )));
+    }
     let mut seen: Vec<String> = Vec::new();
     let mut names = ForbiddenNames::default();
     let mut add = |name: &str, min: usize| {
@@ -1105,7 +1302,7 @@ pub fn forbidden_names(run: &Run) -> ForbiddenNames {
         add(name, 1);
     }
 
-    names
+    Ok(names)
 }
 
 /// Owner and repo segments of a clone URL or scp-style remote; a local path has none
@@ -1187,21 +1384,87 @@ fn read_small(path: &Path) -> Option<String> {
 fn excluded_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
 
-    EXCLUDED_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    prefix_excluded(&lower)
         || EXCLUDED_FILES.contains(&lower.as_str())
         || [".lock", ".min.js", ".min.css"]
             .iter()
             .any(|suffix| lower.ends_with(suffix))
 }
 
+/// Lowercase file name of a license-style text: the stem is an excluded prefix or the prefix is
+/// followed by a non-letter (`license-mit`, `license.md`, `copying.txt`), and the extension is
+/// `md`, `txt`, `rst`, or absent. `NoticeBoard.tsx` and `licenseManager.ts` are source
+fn prefix_excluded(lower: &str) -> bool {
+    // A trailing all-digit part (`LICENSE-APACHE-2.0`) is a version, not an extension
+    let extension = lower
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty() && !ext.chars().all(|ch| ch.is_ascii_digit()));
+
+    if extension.is_some_and(|ext| !EXCLUDED_PREFIX_EXTENSIONS.contains(&ext)) {
+        return false;
+    }
+
+    EXCLUDED_PREFIXES.iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.chars().next().is_some_and(char::is_alphabetic))
+    })
+}
+
+/// Whether a file's type is one that gets minified, so a very long line means a bundle
+fn minifiable(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| MINIFIABLE_EXTENSIONS.contains(&ext))
+}
+
+/// Total bytes of the files under `dir`, without following symlinks
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut pending = vec![dir.to_path_buf()];
+
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+    }
+
+    total
+}
+
+/// Whether the folder at `depth` below the corpus root is left out of the corpus
+fn excluded_dir(name: &std::ffi::OsStr, depth: usize) -> bool {
+    EXCLUDED_ANYWHERE
+        .iter()
+        .any(|dir| name.eq_ignore_ascii_case(dir))
+        || (depth == 1
+            && EXCLUDED_AT_ROOT
+                .iter()
+                .any(|dir| name.eq_ignore_ascii_case(dir)))
+}
+
 /// The study material to compare the spec against
 ///
 /// For a repository, the text files under `study/source`; for a web app, the page text saved in
 /// `study/pages`, so only visible page text is compared. Left out: `.git`, `node_modules`,
-/// `vendor`, `target`, `dist`, and `build` folders; license, copying, notice, and changelog
-/// files; lockfiles; minified files (by name, or any line over 5000 characters); symlinks;
+/// `vendor`, `target`, `dist`, and `build` folders at the corpus root (`node_modules` and `.git`
+/// at any depth), with the bytes skipped per folder recorded; license, copying, notice, and
+/// changelog texts (`.md`, `.txt`, `.rst`, or no extension, and the name is the prefix alone or
+/// the prefix then a non-letter); lockfiles; minified files (by name, or for `.js`, `.mjs`,
+/// `.cjs`, `.css`, `.json`, `.map`, and `.svg` files any line over 5000 bytes); symlinks;
 /// binary files (a NUL in the first 8 KB); and files over 2 MB. Files that are not UTF-8 are
 /// decoded lossily. Reading stops taking files once 64 MB is reached. Every skip is counted in
 /// [`Corpus::coverage`]
@@ -1226,18 +1489,33 @@ pub fn collect_source_texts_capped(run: &Run, max_bytes: usize) -> Result<Corpus
     };
     let excluded_dirs = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&excluded_dirs);
+    let dir_sizes: Arc<Mutex<BTreeMap<String, u64>>> = Arc::default();
+    let sizes = Arc::clone(&dir_sizes);
+    let corpus_root = root.clone();
     let walker = ignore::WalkBuilder::new(&root)
         .standard_filters(false)
         .sort_by_file_path(Ord::cmp)
         .filter_entry(move |entry| {
             let skip = entry.depth() > 0
                 && entry.file_type().is_some_and(|kind| kind.is_dir())
-                && EXCLUDED_DIRS
-                    .iter()
-                    .any(|dir| entry.file_name().eq_ignore_ascii_case(dir));
+                && excluded_dir(entry.file_name(), entry.depth());
 
             if skip {
                 counter.fetch_add(1, Ordering::Relaxed);
+
+                let name = entry
+                    .path()
+                    .strip_prefix(&corpus_root)
+                    .unwrap_or_else(|_| entry.path())
+                    .to_string_lossy()
+                    .into_owned();
+                let bytes = dir_bytes(entry.path());
+
+                *sizes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(name)
+                    .or_default() += bytes;
             }
 
             !skip
@@ -1275,14 +1553,6 @@ pub fn collect_source_texts_capped(run: &Run, max_bytes: usize) -> Result<Corpus
         }
 
         let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-
-        if coverage.bytes_scanned.saturating_add(size) > max_bytes {
-            coverage.skipped_cap += 1;
-            coverage.cap_reached = true;
-
-            continue;
-        }
-
         let Ok(bytes) = std::fs::read(entry.path()) else {
             coverage.skipped_unreadable += 1;
 
@@ -1295,11 +1565,20 @@ pub fn collect_source_texts_capped(run: &Run, max_bytes: usize) -> Result<Corpus
             continue;
         }
 
-        if bytes
-            .split(|byte| *byte == b'\n')
-            .any(|line| line.len() > MAX_LINE_BYTES)
+        if minifiable(&entry.file_name().to_string_lossy())
+            && bytes
+                .split(|byte| *byte == b'\n')
+                .any(|line| line.len() > MAX_LINE_BYTES)
         {
             coverage.skipped_minified += 1;
+
+            continue;
+        }
+
+        // Only a file that would have been compared counts against the cap
+        if coverage.bytes_scanned.saturating_add(size) > max_bytes {
+            coverage.skipped_cap += 1;
+            coverage.cap_reached = true;
 
             continue;
         }
@@ -1319,6 +1598,11 @@ pub fn collect_source_texts_capped(run: &Run, max_bytes: usize) -> Result<Corpus
     }
 
     coverage.excluded_dirs = excluded_dirs.load(Ordering::Relaxed);
+    coverage.excluded_dir_bytes = std::mem::take(
+        &mut *dir_sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
 
     Ok(Corpus { texts, coverage })
 }
@@ -1329,7 +1613,7 @@ mod tests {
 
     use super::{
         ForbiddenNames, LeakKind, check_spec, collect_source_texts, collect_source_texts_capped,
-        forbidden_names, longest_common_run, name_tokens, shingles, tokens,
+        longest_common_run, name_tokens, shingles, tokens,
     };
     use crate::model::ModelConfig;
     use crate::run::{Run, RunOptions, RunState};
@@ -1337,6 +1621,10 @@ mod tests {
     use crate::stages::stacks::StackChoice;
     use crate::target::Target;
     use crate::terms::TERMS_VERSION;
+
+    fn forbidden_names(run: &Run) -> ForbiddenNames {
+        super::forbidden_names(run).unwrap()
+    }
 
     const TWELVE: &str = "one two three four five six seven eight nine ten eleven twelve";
 
@@ -1484,7 +1772,8 @@ mod tests {
         // The name itself never shows in the excerpt
         assert!(findings[0].excerpt.contains("[name]"));
         assert!(!findings[0].excerpt.contains("WidgetCo"));
-        assert_clean(&check("widgetcorp and awidgetco", &[], &["widgetco"], &[]));
+        // A name must start at a word start, so a longer word ending in it is not a match
+        assert_clean(&check("an awidgetco here", &[], &["widgetco"], &[]));
         assert_eq!(check("(widgetco).", &[], &["WIDGETCO"], &[]).len(), 1);
     }
 
@@ -1745,11 +2034,7 @@ mod tests {
             assert_eq!(findings[0].kind, LeakKind::Name);
         }
 
-        for text in [
-            "uses a scan opener here",
-            "uses can openers here",
-            "uses an opener",
-        ] {
+        for text in ["uses a scan opener here", "uses an opener"] {
             assert_clean(&check(text, &[], &["can-opener"], &[]));
         }
 
@@ -1791,12 +2076,232 @@ mod tests {
         assert!(!names.hard.iter().any(|n| n == "notes"));
         assert!(names.hard.iter().any(|n| n == "acmeco"));
 
-        run.state.options.allowed_names = vec!["Acmeco".to_owned(), "notes".to_owned()];
+        run.state.options.allowed_names = vec!["Acmeco".to_owned()];
 
         let names = forbidden_names(&run);
 
         assert!(!names.hard.iter().any(|n| n == "acmeco"));
-        assert!(!names.flag.iter().any(|n| n == "notes"));
+        // The repo name is the original's own name, so it stays forbidden
+        assert!(names.flag.iter().any(|n| n == "notes"));
+    }
+
+    #[test]
+    fn the_targets_own_names_cannot_be_exempted() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for allowed in ["notes", "Notes", "NOTES"] {
+            let mut run = names_run(dir.path(), "https://example.com/acmeco/notes");
+
+            run.state.options.allowed_names = vec!["acmeco".to_owned(), allowed.to_owned()];
+
+            let error = super::forbidden_names(&run).unwrap_err();
+
+            assert!(matches!(error, crate::Error::Config(_)), "{error:?}");
+            assert!(error.to_string().contains("display name or repo name"));
+        }
+
+        let mut web = run_for(
+            Target::Web {
+                url: "https://quillnib.example/".to_owned(),
+            },
+            dir.path(),
+        );
+
+        web.state.options.allowed_names = vec!["other".to_owned()];
+        assert!(super::forbidden_names(&web).is_ok());
+
+        web.state.options.allowed_names = vec![web.state.target.display_name()];
+        assert!(super::forbidden_names(&web).is_err());
+    }
+
+    #[test]
+    fn distinctive_names_match_inside_longer_identifiers() {
+        for text in [
+            "a QuillnibClient class",
+            "the Quillnibs are many",
+            "use quillnib_client here",
+            "MyQuillnib wraps it",
+            "a quillnibCore thing",
+        ] {
+            let findings = check(text, &[], &["quillnib"], &[]);
+
+            assert_eq!(findings.len(), 1, "{text}: {findings:?}");
+            assert_eq!(findings[0].kind, LeakKind::Name);
+            assert!(findings[0].excerpt.contains("[name]"), "{findings:?}");
+            assert!(
+                !findings[0].excerpt.to_lowercase().contains("quillnib"),
+                "{findings:?}"
+            );
+        }
+
+        // Mid-word hits do not count, and short or generic names stay whole-token
+        assert_clean(&check("an xquillnib here", &[], &["quillnib"], &[]));
+        assert_clean(&check("an acmes thing", &[], &["acme"], &[]));
+        assert_clean(&check("the clientele", &[], &["client"], &[]));
+    }
+
+    #[test]
+    fn a_squashed_match_keeps_a_mapping_to_the_original_text() {
+        let text = format!(
+            "{} QuillnibClient {}",
+            "lead ".repeat(30),
+            "tail ".repeat(30)
+        );
+        let findings = check(&text, &[], &["quillnib"], &[]);
+
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].excerpt.contains("[name]"));
+        assert!(findings[0].excerpt.contains("lead"));
+        assert!(findings[0].excerpt.contains("tail"));
+        assert!(!findings[0].excerpt.contains("Client"));
+    }
+
+    #[test]
+    fn names_are_redacted_before_excerpts_are_cut() {
+        // The name straddles the 120 character cut, so a cut first would leave a fragment
+        let text = format!("{} QuillnibClient {TWELVE}", "x".repeat(103));
+        let sources = [text.as_str()];
+        let findings = check(&text, &sources, &["quillnib"], &[]);
+
+        assert!(
+            findings.iter().any(|f| f.kind == LeakKind::SharedText),
+            "{findings:?}"
+        );
+
+        for finding in &findings {
+            let lower = finding.excerpt.to_lowercase();
+
+            assert!(!lower.contains("quill"), "{finding:?}");
+            assert!(!lower.contains("nib"), "{finding:?}");
+        }
+    }
+
+    #[test]
+    fn license_style_names_need_a_boundary_and_a_text_extension() {
+        for name in [
+            "LICENSE",
+            "LICENSE-MIT",
+            "LICENSE.md",
+            "license.txt",
+            "COPYING",
+            "COPYING.txt",
+            "NOTICE.rst",
+            "CHANGELOG.md",
+            "LICENSE-APACHE-2.0",
+        ] {
+            assert!(super::excluded_file(name), "{name}");
+        }
+
+        for name in [
+            "NoticeBoard.tsx",
+            "licenseManager.ts",
+            "changelogParser.rs",
+            "LicenseChecker",
+            "notices.md",
+            "license.rs",
+            "copying.py",
+        ] {
+            assert!(!super::excluded_file(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_minifiable_files_are_dropped_for_long_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = names_run(dir.path(), "https://example.com/acmeco/widgetry");
+        let source = dir.path().join("study/source");
+        let long = "word ".repeat(1500);
+
+        std::fs::create_dir_all(&source).unwrap();
+
+        for name in [
+            "a.js", "b.mjs", "c.cjs", "d.css", "e.json", "f.map", "g.svg",
+        ] {
+            std::fs::write(source.join(name), &long).unwrap();
+        }
+
+        for name in ["prose.md", "notes.txt", "page.html", "main.rs"] {
+            std::fs::write(source.join(name), &long).unwrap();
+        }
+
+        let coverage = collect_source_texts(&run).unwrap().coverage;
+
+        assert_eq!(coverage.skipped_minified, 7);
+        assert_eq!(coverage.files_scanned, 4);
+    }
+
+    #[test]
+    fn build_dirs_are_excluded_only_at_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = names_run(dir.path(), "https://example.com/acmeco/widgetry");
+        let source = dir.path().join("study/source");
+
+        for sub in [
+            "vendor",
+            "build",
+            "src/build",
+            "src/vendor",
+            "pkg/node_modules/dep",
+            "pkg/.git",
+        ] {
+            std::fs::create_dir_all(source.join(sub)).unwrap();
+        }
+
+        std::fs::write(source.join("vendor/a.txt"), "12345").unwrap();
+        std::fs::write(source.join("build/b.txt"), "123").unwrap();
+        std::fs::write(source.join("src/build/c.txt"), "kept build").unwrap();
+        std::fs::write(source.join("src/vendor/d.txt"), "kept vendor").unwrap();
+        std::fs::write(source.join("pkg/node_modules/dep/e.js"), "1234567").unwrap();
+        std::fs::write(source.join("pkg/.git/f"), "12").unwrap();
+
+        let corpus = collect_source_texts(&run).unwrap();
+        let coverage = &corpus.coverage;
+
+        assert_eq!(coverage.files_scanned, 2);
+        assert_eq!(coverage.excluded_dirs, 4);
+        assert_eq!(coverage.excluded_dir_bytes.get("vendor"), Some(&5));
+        assert_eq!(coverage.excluded_dir_bytes.get("build"), Some(&3));
+        assert_eq!(
+            coverage.excluded_dir_bytes.get("pkg/node_modules"),
+            Some(&7)
+        );
+        assert_eq!(coverage.excluded_dir_bytes.get("pkg/.git"), Some(&2));
+        assert!(corpus.texts.iter().any(|t| t == "kept build"));
+        assert!(corpus.texts.iter().any(|t| t == "kept vendor"));
+    }
+
+    #[test]
+    fn skipped_cap_counts_only_files_that_would_have_been_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = names_run(dir.path(), "https://example.com/acmeco/widgetry");
+        let source = dir.path().join("study/source");
+
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.txt"), "aaaa").unwrap();
+        std::fs::write(source.join("b.txt"), "bbbb").unwrap();
+        std::fs::write(source.join("bin.dat"), b"abc\0def").unwrap();
+        std::fs::write(source.join("min.js"), "x".repeat(6000)).unwrap();
+        std::fs::write(source.join("zz.lock"), "locked").unwrap();
+
+        let coverage = collect_source_texts_capped(&run, 6).unwrap().coverage;
+
+        assert!(coverage.cap_reached);
+        assert_eq!(coverage.skipped_cap, 1);
+        assert_eq!(coverage.skipped_binary, 1);
+        assert_eq!(coverage.skipped_minified, 1);
+        assert_eq!(coverage.skipped_excluded, 1);
+        assert_eq!(coverage.files_scanned, 1);
+
+        // Nothing but skipped kinds never reaches the cap
+        std::fs::remove_file(source.join("a.txt")).unwrap();
+        std::fs::remove_file(source.join("b.txt")).unwrap();
+
+        assert!(
+            !collect_source_texts_capped(&run, 6)
+                .unwrap()
+                .coverage
+                .cap_reached
+        );
     }
 
     #[test]
@@ -1884,6 +2389,7 @@ mod tests {
         assert_eq!(coverage.skipped_binary, 1);
         assert_eq!(coverage.skipped_too_large, 1);
         assert_eq!(coverage.excluded_dirs, 5);
+        assert_eq!(coverage.excluded_dir_bytes.get("vendor"), Some(&11));
         assert!(!coverage.cap_reached);
         assert!(!coverage.visible_text_only);
         assert!(corpus.texts.iter().any(|t| t.contains("caf")));

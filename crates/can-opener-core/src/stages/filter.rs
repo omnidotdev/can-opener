@@ -118,12 +118,17 @@ async fn run_capped(
 ) -> Result<FilterOutcome> {
     let result = run_inner(run, provider, corpus_cap).await;
 
-    if result.is_err() {
+    match result {
+        Ok(outcome) => Ok(outcome),
         // A failed run must not look finished, whatever an earlier run left in the state
-        let _ = run.invalidate_from(Stage::Filter);
+        Err(error) => match run.invalidate_from(Stage::Filter) {
+            Ok(()) => Err(error),
+            Err(unmark) => Err(stage_error(format!(
+                "{error}; also could not un-mark the stage, so it may still look finished: \
+                 {unmark}"
+            ))),
+        },
     }
-
-    result
 }
 
 /// What the checks compare the clean spec against, and where they report
@@ -197,6 +202,7 @@ fn build_gate(
     work_dir: &Path,
     corpus_cap: usize,
 ) -> Result<Gate> {
+    let names = leak::forbidden_names(run)?;
     let corpus = leak::collect_source_texts_capped(run, corpus_cap)?;
     let coverage = &corpus.coverage;
     let partial_allowed = coverage.cap_reached && run.state.options.allow_partial_leak_corpus;
@@ -216,10 +222,17 @@ fn build_gate(
         ));
     }
 
+    if !run.state.options.allowed_names.is_empty() {
+        notes.push(format!(
+            "names exempt from the name check (allowed_names): {}",
+            run.state.options.allowed_names.join(", ")
+        ));
+    }
+
     let skipped = coverage.skipped_cap;
     let gate = Gate {
         raw,
-        names: leak::forbidden_names(run),
+        names,
         canaries: run.state.options.canaries.clone(),
         corpus,
         notes,

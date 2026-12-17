@@ -615,25 +615,101 @@ async fn the_wall_keeps_names_and_source_out_of_every_provider_turn() {
     std::fs::write(source.join("main.txt"), main).unwrap();
     std::fs::write(source.join("package.json"), r#"{"name":"quillnib-kit"}"#).unwrap();
 
-    let provider = ScriptedProvider::new(clean_script());
+    // The raw spec itself carries a forbidden name and a 12-token source run, which the agent
+    // writes straight through before the checks send it back
+    let planted = format!("Intro. {main} Outro. QuillnibClient\n");
 
-    run(&mut run_, &provider).await.unwrap();
+    std::fs::write(dir.path().join("study/raw-spec/00-overview.md"), &planted).unwrap();
 
-    let bodies = read_turn_bodies(&provider);
+    let mut script = vec![
+        read_all(),
+        write_all(&planted, CLEAN_FEATURES),
+        Reply::text("Done."),
+    ];
 
-    assert!(bodies.len() >= 3);
+    script.extend(fix("00-overview.md", "A tool for items, rewritten.\n"));
 
-    for body in &bodies {
-        let squashed = alnum_lower(body);
+    let provider = ScriptedProvider::new(script);
+    let outcome = run(&mut run_, &provider).await.unwrap();
 
-        for name in ["quillnib", "zorblaxowner", "zorblax", "quillnibkit"] {
-            assert!(!squashed.contains(name), "{name} in a provider turn");
-        }
+    assert_eq!(outcome.rounds, 1);
 
-        for text in [main, SOURCE_TEXT] {
-            assert!(longest_common_run(text, body) < 12);
-        }
+    let report: LeakCheckReport =
+        serde_json::from_slice(&std::fs::read(dir.path().join("filter/leak-check.json")).unwrap())
+            .unwrap();
+
+    assert_eq!(report.findings, []);
+
+    let final_spec = Spec::read(&dir.path().join("spec")).unwrap();
+
+    for text in final_spec.sections.values() {
+        let squashed = alnum_lower(text);
+
+        assert!(!squashed.contains("quillnib") && !squashed.contains("zorblax"));
+        assert!(longest_common_run(main, text) < 12);
     }
+
+    let turns = provider.turns();
+
+    assert!(turns.len() >= 4);
+
+    let mut after_fix = 0;
+
+    for turn in &turns {
+        // The system prompt and tool definitions never hold a name or source text
+        let fixed = json!({
+            "system": turn.system,
+            "tools": turn.tools.iter().map(|t| json!([t.name, t.description, t.schema])).collect::<Vec<_>>(),
+        })
+        .to_string();
+
+        for name in ["quillnib", "zorblax"] {
+            assert!(!alnum_lower(&fixed).contains(name), "{name} in the prompt");
+        }
+
+        // Source text that is not in the raw spec appears in no turn at all
+        assert!(
+            longest_common_run(
+                SOURCE_TEXT,
+                &serde_json::Value::Array(turn.messages.clone()).to_string()
+            ) < 12
+        );
+
+        // From the fix task on, nothing issued carries the name or the run, only placeholders
+        let Some(at) = turn
+            .messages
+            .iter()
+            .position(|message| message.to_string().contains("Fix every"))
+        else {
+            continue;
+        };
+
+        after_fix += 1;
+
+        let issued: String = turn.messages[at..]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let squashed = alnum_lower(&issued);
+
+        for name in ["quillnib", "zorblax", "zorblaxowner", "quillnibkit"] {
+            assert!(!squashed.contains(name), "{name} after the fix task");
+        }
+
+        assert!(longest_common_run(main, &issued) < 12);
+    }
+
+    assert!(after_fix >= 2, "turns after the fix task: {after_fix}");
+
+    let task = turns
+        .iter()
+        .flat_map(|turn| turn.messages.iter())
+        .map(ToString::to_string)
+        .find(|text| text.contains("Fix every"))
+        .unwrap();
+
+    assert!(task.contains("[name]"));
 }
 
 #[tokio::test]
@@ -964,20 +1040,51 @@ async fn a_generic_original_name_is_flagged_not_failed() {
 }
 
 #[tokio::test]
-async fn allowed_names_are_exempt() {
+async fn allowed_names_are_exempt_and_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let mut run_ = make_run(dir.path());
 
-    run_.state.options.allowed_names = vec!["widget".to_owned()];
+    // The owner segment is exempt; the repo name `widget` stays forbidden
+    run_.state.options.allowed_names = vec!["acme".to_owned()];
     with_study(dir.path());
 
     let provider = ScriptedProvider::new(vec![
         read_all(),
-        write_all("Works like a widget does.\n", CLEAN_FEATURES),
+        write_all("Made by acme for items.\n", CLEAN_FEATURES),
         Reply::text("Done."),
     ]);
 
     assert_eq!(run(&mut run_, &provider).await.unwrap().rounds, 0);
+
+    let report: LeakCheckReport =
+        serde_json::from_slice(&std::fs::read(dir.path().join("filter/leak-check.json")).unwrap())
+            .unwrap();
+
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("allowed_names") && note.contains("acme")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[tokio::test]
+async fn the_targets_own_names_cannot_be_exempted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run_ = make_run(dir.path());
+
+    run_.state.options.allowed_names = vec!["Widget".to_owned()];
+    with_study(dir.path());
+
+    // No model call is made: the run refuses before the agent starts
+    let provider = ScriptedProvider::new(Vec::new());
+    let error = run(&mut run_, &provider).await.unwrap_err();
+
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+    assert!(provider.turns().is_empty());
+    assert!(!run_.state.completed.contains(&Stage::Filter));
 }
 
 #[tokio::test]
