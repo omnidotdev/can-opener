@@ -4,10 +4,12 @@
 //! separate agent, rewrites that raw spec into `<run>/spec/` and removes anything copied, so the
 //! builder only ever sees the filtered spec
 
+pub mod browser;
 pub mod repo_tools;
 pub mod stack_detect;
 pub mod web_fingerprint;
 pub mod web_robots;
+pub mod web_tools;
 
 use crate::model::{Effort, Provider, Usage};
 use crate::run::{Run, Stage};

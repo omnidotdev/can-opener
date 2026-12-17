@@ -57,6 +57,12 @@ pub fn repo_tools(source: PathBuf, raw_spec: PathBuf) -> Vec<Box<dyn Tool>> {
     ]
 }
 
+/// The tool that writes raw spec sections into `raw_spec`
+#[must_use]
+pub(super) fn spec_writer(raw_spec: PathBuf) -> Box<dyn Tool> {
+    Box::new(WriteSpecSection { dir: raw_spec })
+}
+
 /// Resolve `relative` under `root`, refusing absolute paths, `..`, and symlinks
 fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let mut path = root.to_path_buf();
@@ -110,7 +116,7 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-fn schema(properties: &Value, required: &[&str]) -> Value {
+pub(super) fn schema(properties: &Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": properties,
