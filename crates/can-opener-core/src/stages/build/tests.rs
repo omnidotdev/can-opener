@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7,12 +7,13 @@ use serde_json::{Value, json};
 
 use super::tools::{self, MAX_READ_BYTES, MAX_WRITE_BYTES};
 use super::{
-    BuildReport, BuildSandbox, SandboxFactory, approve_review, review_approved, run as run_build,
+    BuildReport, BuildSandbox, SandboxFactory, approve_review, missing_feature_tests,
+    review_approved, run as run_build,
 };
 use crate::Error;
 use crate::agent::{Tool, ToolOutput};
 use crate::model::mock::ScriptedProvider;
-use crate::model::{ModelConfig, Reply};
+use crate::model::{ModelConfig, Reply, Usage};
 use crate::run::{Run, RunOptions, RunState, Stage, Toggle};
 use crate::sandbox::ExecResult;
 use crate::stages::spec::SECTIONS;
@@ -48,6 +49,7 @@ fn make_run(root: &Path) -> Run {
                 canaries: vec![CANARY.to_owned()],
                 allowed_names: Vec::new(),
                 allow_partial_leak_corpus: false,
+                max_build_tokens: None,
             },
             completed: vec![Stage::Scout, Stage::Study, Stage::Filter],
             terms_version: TERMS_VERSION.to_owned(),
@@ -91,6 +93,9 @@ struct State {
     test_exit: Mutex<i32>,
     stdout: Mutex<String>,
     unsafe_entries: AtomicUsize,
+    teardown_fails: AtomicBool,
+    // A file the final test run writes into the build folder, as `(path, text)`
+    test_writes: Mutex<Option<(std::path::PathBuf, String)>>,
 }
 
 struct FakeFactory(Arc<State>);
@@ -119,6 +124,10 @@ impl BuildSandbox for FakeSandbox {
 
         let is_tests = command == profile("typescript").unwrap().test_cmd;
 
+        if is_tests && let Some((path, text)) = self.0.test_writes.lock().unwrap().clone() {
+            std::fs::write(path, text).unwrap();
+        }
+
         Ok(ExecResult {
             stdout: self.0.stdout.lock().unwrap().clone(),
             stderr: String::new(),
@@ -136,6 +145,10 @@ impl BuildSandbox for FakeSandbox {
 
     async fn teardown(&self) -> Result<()> {
         self.0.torn.fetch_add(1, Ordering::SeqCst);
+
+        if self.0.teardown_fails.load(Ordering::SeqCst) {
+            return Err(Error::Sandbox("removal refused".to_owned()));
+        }
 
         Ok(())
     }
@@ -339,11 +352,17 @@ async fn review_must_be_approved_first() {
 
     assert!(approve_review(&run, "  ").is_err());
     approve_review(&run, "Reviewer").unwrap();
-    assert!(review_approved(&run.filter_dir().unwrap()));
+    assert!(review_approved(
+        &run.filter_dir().unwrap(),
+        &run.dir(Stage::Filter).unwrap()
+    ));
 
     // Changed notes need a new approval
     std::fs::write(&notes, "- another item\n").unwrap();
-    assert!(!review_approved(&run.filter_dir().unwrap()));
+    assert!(!review_approved(
+        &run.filter_dir().unwrap(),
+        &run.dir(Stage::Filter).unwrap()
+    ));
 
     approve_review(&run, "Reviewer").unwrap();
     run_build(&mut run, &provider, &FakeFactory(state))
@@ -410,7 +429,11 @@ async fn a_name_in_the_output_triggers_a_fix_round() {
 
     // The fix task is redacted
     let turns = provider.turns();
-    let task = format!("{:?}", turns[3].messages.last().unwrap());
+    let task = turns
+        .iter()
+        .map(|turn| format!("{:?}", turn.messages.last().unwrap()))
+        .find(|last| last.contains("automated checks"))
+        .expect("a fix task was sent");
 
     assert!(task.contains("[name]"), "{task}");
     assert!(!task.to_lowercase().contains("quillmark"));
@@ -478,7 +501,13 @@ fn tool_set(dir: &Path) -> (Vec<Box<dyn Tool>>, std::path::PathBuf) {
     let sandbox: Arc<dyn BuildSandbox> = Arc::new(FakeSandbox(Arc::new(State::default())));
 
     (
-        tools::tools(spec, build.clone(), sandbox, Arc::new(AtomicUsize::new(0))),
+        tools::tools(
+            spec,
+            build.clone(),
+            sandbox,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        ),
         build,
     )
 }
@@ -649,4 +678,377 @@ fn every_tool_schema_is_strict() {
     for tool in set {
         assert_eq!(tool.spec().schema["additionalProperties"], false);
     }
+}
+
+async fn tainted_stack(run: &Run, edit: impl FnOnce(&mut ResolvedStack)) {
+    let mut stack = crate::stages::stacks::resolve(run, None).await.unwrap();
+
+    edit(&mut stack);
+    std::fs::write(
+        run.stack_dir().unwrap().join("resolved.json"),
+        serde_json::to_vec(&stack).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stack_text_with_a_name_or_marker_fails_before_the_sandbox() {
+    type Edit = fn(&mut ResolvedStack);
+
+    let edits: [Edit; 5] = [
+        |stack| stack.summary = "TypeScript, a QuillMark clone".to_owned(),
+        |stack| stack.guidance = format!("Remember {CANARY} always"),
+        |stack| stack.notes = vec!["see https://example.com/zorbo/quillmark".to_owned()],
+        |stack| stack.test_cmd = "echo quillmark".to_owned(),
+        |stack| stack.guidance = "plain".to_owned(),
+    ];
+
+    for (i, edit) in edits.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = fixture(dir.path());
+        let state = Arc::new(State::default());
+        let provider = ScriptedProvider::new(happy_script());
+
+        tainted_stack(&run, edit).await;
+
+        let result = run_build(&mut run, &provider, &FakeFactory(Arc::clone(&state))).await;
+
+        if i == 4 {
+            // Control case: clean text goes through
+            result.unwrap();
+
+            continue;
+        }
+
+        let err = result.unwrap_err();
+
+        assert!(matches!(err, Error::Stage { .. }), "{err}");
+        assert!(err.to_string().contains("stack"), "{err}");
+        assert!(!err.to_string().to_lowercase().contains("quillmark"));
+        assert!(!err.to_string().contains(CANARY));
+        assert!(provider.turns().is_empty());
+        assert_eq!(state.starts.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_name_in_a_spec_section_fails_before_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let state = Arc::new(State::default());
+
+    std::fs::write(dir.path().join("spec/00-overview.md"), "Like QuillMark.\n").unwrap();
+
+    let err = run_build(
+        &mut run,
+        &ScriptedProvider::new(happy_script()),
+        &FakeFactory(Arc::clone(&state)),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.to_string().contains("00-overview.md"), "{err}");
+    assert_eq!(state.starts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn approval_covers_the_spec_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let state = Arc::new(State::default());
+    let provider = ScriptedProvider::new(happy_script());
+
+    std::fs::write(
+        run.filter_dir().unwrap().join("REVIEW.md"),
+        "- features: something odd\n",
+    )
+    .unwrap();
+    approve_review(&run, "Reviewer").unwrap();
+
+    // A section edited after approval voids it
+    std::fs::write(
+        dir.path().join("spec/00-overview.md"),
+        "Edited after approval.\n",
+    )
+    .unwrap();
+
+    let err = run_build(&mut run, &provider, &FakeFactory(Arc::clone(&state)))
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("approve"), "{err}");
+    assert_eq!(state.starts.load(Ordering::SeqCst), 0);
+
+    approve_review(&run, "Reviewer").unwrap();
+    run_build(&mut run, &provider, &FakeFactory(state))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn feature_tokens_count_only_in_test_files() {
+    let texts = |files: &[(&str, &str)]| -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+            .collect()
+    };
+    let ids = ["F1", "F2", "F3", "F5", "F12"];
+
+    let missing = missing_feature_tests(
+        &ids,
+        &texts(&[
+            ("src/items.rs", "fn f3_rejects() {}\n"),
+            ("tests/items.rs", "fn f3_rejects_empty() {}\n"),
+            ("src/app.test.ts", "test('F12 shares', () => {});\n"),
+            ("README.md", "F1 and F2 are described here\n"),
+            ("src/style.test.css", "a { color: #F5F5F5; }\n"),
+            ("docs/spec-notes.txt", "F2\n"),
+        ]),
+    );
+
+    assert_eq!(missing, ["F1", "F5"]);
+
+    // Lowercase word and underscore forms, not digits glued to letters
+    assert_eq!(
+        missing_feature_tests(
+            &["F1", "F7"],
+            &texts(&[("spec/a.ts", "it('f1 works'); const f7x = 1;")])
+        ),
+        ["F7"]
+    );
+}
+
+#[tokio::test]
+async fn text_the_post_step_writes_is_leak_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let state = Arc::new(State::default());
+    let provider = ScriptedProvider::new(happy_script());
+
+    // Changed by the last test run, after the inputs passed their check; the post-step builds
+    // the readme from it
+    *state.test_writes.lock().unwrap() = Some((
+        dir.path().join("spec/00-overview.md"),
+        "A clone of QuillMark.\n".to_owned(),
+    ));
+
+    let err = run_build(&mut run, &provider, &FakeFactory(Arc::clone(&state)))
+        .await
+        .unwrap_err();
+    let turns = provider.turns().len();
+
+    assert!(matches!(err, Error::Stage { .. }), "{err}");
+    assert!(err.to_string().contains("after the build"), "{err}");
+    assert!(!err.to_string().to_lowercase().contains("quillmark"));
+    assert!(!run.state.completed.contains(&Stage::Build));
+    // No fix round was offered
+    assert_eq!(turns, 3);
+    assert_eq!(state.torn.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn files_the_test_run_writes_are_leak_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let state = Arc::new(State::default());
+    let provider = ScriptedProvider::new(happy_script());
+
+    *state.test_writes.lock().unwrap() = Some((
+        dir.path().join("build/late.ts"),
+        "// QuillMark\n".to_owned(),
+    ));
+
+    let err = run_build(&mut run, &provider, &FakeFactory(Arc::clone(&state)))
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("test run"), "{err}");
+    assert!(!err.to_string().to_lowercase().contains("quillmark"));
+    assert_eq!(provider.turns().len(), 3);
+    assert!(!dir.path().join("build/LICENSE").exists());
+}
+
+fn with_usage(mut replies: Vec<Reply>, input: u64, output: u64) -> Vec<Reply> {
+    for reply in &mut replies {
+        reply.usage = Usage {
+            input_tokens: input,
+            output_tokens: output,
+            ..Usage::default()
+        };
+    }
+
+    replies
+}
+
+#[tokio::test]
+async fn usage_is_recorded_and_the_budget_spans_the_passes() {
+    // 3 replies of 15 tokens each
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let outcome = run_build(
+        &mut run,
+        &ScriptedProvider::new(with_usage(happy_script(), 10, 5)),
+        &FakeFactory(Arc::new(State::default())),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.usage.input_tokens, 30);
+    assert_eq!(report(dir.path()).usage.output_tokens, 15);
+
+    // The first pass is within 100 tokens (90), the fix round pushes the total past it
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+
+    run.state.options.max_build_tokens = Some(100);
+
+    let state = Arc::new(State::default());
+    let err = run_build(
+        &mut run,
+        &ScriptedProvider::new(with_usage(leaky_script(&["export const a = 1;\n"]), 20, 10)),
+        &FakeFactory(Arc::clone(&state)),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(err, Error::Stage { .. }), "{err}");
+    assert!(err.to_string().contains("token budget"), "{err}");
+    assert_eq!(state.torn.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_single_pass_over_the_budget_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+
+    run.state.options.max_build_tokens = Some(50);
+
+    let err = run_build(
+        &mut run,
+        &ScriptedProvider::new(with_usage(happy_script(), 40, 20)),
+        &FakeFactory(Arc::new(State::default())),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.to_string().contains("token budget"), "{err}");
+}
+
+#[tokio::test]
+async fn registry_lookups_are_flagged_not_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let script = vec![
+        read_all(),
+        Reply::tool_uses(vec![
+            (
+                "x1".to_owned(),
+                "run".to_owned(),
+                json!({ "command": "npm search markdown" }),
+            ),
+            (
+                "x2".to_owned(),
+                "run".to_owned(),
+                json!({ "command": "cargo search serde" }),
+            ),
+            (
+                "x3".to_owned(),
+                "run".to_owned(),
+                json!({ "command": "bun install" }),
+            ),
+            (
+                "x4".to_owned(),
+                "run".to_owned(),
+                json!({ "command": "npm search markdown" }),
+            ),
+        ]),
+        Reply::text("Built it."),
+    ];
+
+    run_build(
+        &mut run,
+        &ScriptedProvider::new(script),
+        &FakeFactory(Arc::new(State::default())),
+    )
+    .await
+    .unwrap();
+
+    let mut flagged = report(dir.path()).flagged_commands;
+
+    flagged.sort();
+
+    assert_eq!(flagged, ["cargo search serde", "npm search markdown"]);
+}
+
+#[tokio::test]
+async fn a_failed_teardown_is_kept_in_the_stage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let state = Arc::new(State::default());
+
+    state.teardown_fails.store(true, Ordering::SeqCst);
+
+    let err = run_build(
+        &mut run,
+        &ScriptedProvider::new(happy_script()),
+        &FakeFactory(Arc::clone(&state)),
+    )
+    .await
+    .unwrap_err();
+
+    // The build is fine, but cleanup fails: the stage fails with the cleanup error
+
+    assert!(err.to_string().contains("removal refused"), "{err}");
+
+    // The stage fails and cleanup fails too: both show
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let state = Arc::new(State::default());
+
+    state.teardown_fails.store(true, Ordering::SeqCst);
+
+    let still = "// QuillMark again\n";
+    let err = run_build(
+        &mut run,
+        &ScriptedProvider::new(leaky_script(&[still, still])),
+        &FakeFactory(state),
+    )
+    .await
+    .unwrap_err();
+    let message = err.to_string();
+
+    assert!(message.contains("forbidden name"), "{message}");
+    assert!(message.contains("removal refused"), "{message}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_undeletable_old_build_gets_a_clear_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = fixture(dir.path());
+    let locked = dir.path().join("build/locked");
+
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("file"), "x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Root ignores permissions, so the case cannot happen there
+    if std::fs::write(locked.join("probe"), "x").is_ok() {
+        return;
+    }
+
+    let err = run_build(
+        &mut run,
+        &ScriptedProvider::new(happy_script()),
+        &FakeFactory(Arc::new(State::default())),
+    )
+    .await
+    .unwrap_err();
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(err.to_string().contains("sufficient permissions"), "{err}");
 }

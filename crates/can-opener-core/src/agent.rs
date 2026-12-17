@@ -65,6 +65,8 @@ pub struct Conversation {
     turn: Turn,
     recorded: usize,
     sent: usize,
+    // Input plus output tokens sent so far, across every call on this conversation
+    spent: u64,
 }
 
 /// One stage's agent: a system prompt, a tool set, and a provider
@@ -83,6 +85,8 @@ pub struct Agent<'a> {
     pub max_turns: usize,
     /// Longest one tool call may run before it becomes a `TIMEOUT` error (default 15 minutes)
     pub tool_timeout: Duration,
+    /// Most input plus output tokens one conversation may use across all its calls, when set
+    pub token_budget: Option<u64>,
     /// Folder for the stage transcripts
     pub transcript_dir: PathBuf,
     // Specs read once at construction; `tools` must not be changed afterwards
@@ -128,6 +132,7 @@ impl<'a> Agent<'a> {
             effort,
             max_turns: DEFAULT_MAX_TURNS,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            token_budget: None,
             transcript_dir,
             specs,
         })
@@ -143,6 +148,16 @@ impl<'a> Agent<'a> {
         let mut conversation = self.conversation();
 
         self.continue_with(&mut conversation, task).await
+    }
+
+    /// Cap the input plus output tokens a conversation may use across all its calls
+    ///
+    /// The request that crosses the cap still completes; the call then fails with a stage error
+    #[must_use]
+    pub const fn with_token_budget(mut self, budget: u64) -> Self {
+        self.token_budget = Some(budget);
+
+        self
     }
 
     /// Start an empty conversation, to be driven with [`Agent::continue_with`]
@@ -161,6 +176,7 @@ impl<'a> Agent<'a> {
                 effort: self.effort,
             },
             recorded: 0,
+            spent: 0,
             sent: 0,
         }
     }
@@ -185,6 +201,7 @@ impl<'a> Agent<'a> {
             turn,
             recorded,
             sent,
+            spent,
         } = conversation;
 
         turn.messages.push(json!({
@@ -207,6 +224,15 @@ impl<'a> Agent<'a> {
             self.record(run_id, *sent, *recorded, turn, &reply)?;
             *recorded = turn.messages.len();
             add_usage(&mut usage, &reply.usage);
+            *spent += reply.usage.input_tokens + reply.usage.output_tokens;
+
+            if let Some(budget) = self.token_budget
+                && *spent > budget
+            {
+                return Err(self.stage_error(format!(
+                    "token budget of {budget} input and output tokens exceeded ({spent} used)"
+                )));
+            }
 
             let Reply {
                 content,

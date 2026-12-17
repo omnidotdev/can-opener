@@ -11,6 +11,9 @@ pub const TERMS_TEXT: &str = include_str!("terms/TERMS.md");
 /// Disclaimer printed at the top of every audit report
 pub const REPORT_DISCLAIMER: &str = "AI-assisted independent reimplementation. This report records the process used; it is not legal advice and does not guarantee the absence of infringement. The user who ran this process is responsible for its use.";
 
+/// Disclaimer in the README of every rebuild
+pub const README_DISCLAIMER: &str = "This project is an independent reimplementation created with AI assistance. It is not affiliated with, endorsed by, or derived from the source code of any other product. It is provided as is, without warranty of any kind, and nothing here is legal advice. Whoever runs, modifies or distributes it is responsible for their use.";
+
 /// Notice shipped with every rebuild
 pub const NOTICE_TEXT: &str = "Independent reimplementation. Not affiliated with, endorsed by, or derived from the source code of any other product. Provided as is, without warranty of any kind.";
 
@@ -166,8 +169,9 @@ impl Attestation {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPTANCE_FILE, Acceptance, Attestation, AttestationKind, NOTICE_TEXT, REPORT_DISCLAIMER,
-        TERMS_TEXT, TERMS_VERSION, accept_in, accepted_in, config_dir_from, require_in,
+        ACCEPTANCE_FILE, Acceptance, Attestation, AttestationKind, NOTICE_TEXT, README_DISCLAIMER,
+        REPORT_DISCLAIMER, TERMS_TEXT, TERMS_VERSION, accept_in, accepted_in, config_dir_from,
+        require_in,
     };
     use crate::Error;
     use crate::util::sha256_hex;
@@ -283,6 +287,11 @@ mod tests {
                 "report disclaimer",
                 REPORT_DISCLAIMER,
                 "00937ceee2c951bdeeb59f54dde1bdef172820ba990793b7e6b2c4eeb9b5267c",
+            ),
+            (
+                "readme disclaimer",
+                README_DISCLAIMER,
+                "2d629e0538d16644dafa9b552958aaa5ed59882754fd836231b8e17f43cca6ac",
             ),
             (
                 "notice",

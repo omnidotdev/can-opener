@@ -6,7 +6,7 @@ use crate::model::ModelConfig;
 use crate::run::{Run, RunOptions, RunState};
 use crate::stages::stacks::StackChoice;
 use crate::target::Target;
-use crate::terms::{NOTICE_TEXT, REPORT_DISCLAIMER, TERMS_VERSION};
+use crate::terms::{NOTICE_TEXT, README_DISCLAIMER, TERMS_VERSION};
 
 fn make_run(root: &Path, license: &str) -> Run {
     let spec = root.join("spec");
@@ -40,6 +40,7 @@ fn make_run(root: &Path, license: &str) -> Run {
                 canaries: Vec::new(),
                 allowed_names: Vec::new(),
                 allow_partial_leak_corpus: false,
+                max_build_tokens: None,
             },
             completed: Vec::new(),
             terms_version: TERMS_VERSION.to_owned(),
@@ -82,12 +83,11 @@ fn writes_every_file_with_markers() {
     assert!(readme.contains("Second paragraph here."));
     assert!(!readme.contains("Third paragraph"));
     assert!(readme.contains("- Write notes\n- Sync notes\n"));
-    assert!(readme.contains("docker compose up"));
-    assert!(readme.contains(".env.example"));
+    assert!(!readme.contains("docker compose up"));
+    assert!(readme.contains("build and run scripts"));
     assert!(readme.contains("## License"));
     assert!(readme.contains("## Disclaimer"));
-    assert!(readme.contains(REPORT_DISCLAIMER));
-    assert!(readme.contains("not affiliated with or endorsed by"));
+    assert!(readme.contains(README_DISCLAIMER));
 
     assert!(read(&run, "CONTRIBUTING.md").contains("Contributing to Inkwell"));
     let conduct = read(&run, "CODE_OF_CONDUCT.md");
@@ -201,4 +201,97 @@ fn symlinked_target_file_is_refused() {
     assert!(matches!(err, Error::Sandbox(_)));
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
     assert!(!build.join("LICENSE").exists());
+}
+
+#[test]
+fn self_host_readme_mentions_docker_compose() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = make_run(dir.path(), "MIT");
+
+    run.state.options.toggles = vec![crate::run::Toggle::SelfHost];
+    write_post_files(&run).unwrap();
+
+    let readme = read(&run, "README.md");
+
+    assert!(readme.contains("docker compose up"));
+    assert!(readme.contains(".env.example"));
+}
+
+#[test]
+fn weak_disclaimer_and_wrong_license_are_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = make_run(dir.path(), "MIT");
+    let build = run.root.join("build");
+
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(
+        build.join("README.md"),
+        "# Inkwell\n\nNotes.\n\n## License\n\nLicensed under GPL-3.0.\n\n## Usage\n\nRun it.\n\n## Disclaimer\n\nNo promises.\n\n```sh\n## not a heading\n```\n",
+    )
+    .unwrap();
+
+    write_post_files(&run).unwrap();
+    let first = read(&run, "README.md");
+
+    write_post_files(&run).unwrap();
+
+    assert_eq!(first, read(&run, "README.md"));
+    assert!(first.contains(README_DISCLAIMER));
+    assert!(first.contains("Licensed under MIT. See [LICENSE](LICENSE)."));
+    assert!(!first.contains("GPL-3.0"));
+    assert!(!first.contains("No promises."));
+    assert!(first.contains("## Usage\n\nRun it."));
+    assert!(first.contains("Notes."));
+    assert_eq!(first.matches("## Disclaimer").count(), 1);
+    assert_eq!(first.matches("## License").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_readme_is_refused_and_the_target_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = make_run(dir.path(), "MIT");
+    let build = run.root.join("build");
+
+    std::fs::create_dir_all(&build).unwrap();
+
+    let outside = dir.path().join("outside.txt");
+
+    std::fs::write(&outside, "secret outside text").unwrap();
+    std::os::unix::fs::symlink(&outside, build.join("README.md")).unwrap();
+
+    let err = write_post_files(&run).unwrap_err();
+
+    assert!(matches!(err, Error::Sandbox(_)), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "secret outside text"
+    );
+    assert!(!build.join("LICENSE").exists());
+
+    // The read itself never follows a link, even if the earlier check was raced
+    let err = super::read_existing_readme(&build.join("README.md")).unwrap_err();
+
+    assert!(matches!(err, Error::Sandbox(_)), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_swapped_in_after_the_check_is_replaced_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = dir.path().join("build");
+
+    std::fs::create_dir_all(&build).unwrap();
+
+    let outside = dir.path().join("outside.txt");
+
+    std::fs::write(&outside, "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, build.join("CONTRIBUTING.md")).unwrap();
+    crate::util::write_bytes_atomic(&build.join("CONTRIBUTING.md"), b"new").unwrap();
+
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    assert_eq!(
+        std::fs::read_to_string(build.join("CONTRIBUTING.md")).unwrap(),
+        "new"
+    );
 }

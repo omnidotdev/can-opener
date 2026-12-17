@@ -1,15 +1,13 @@
 //! Deterministic post-step after the Build agent: license and community files
 
-use std::{
-    fmt::Write as _,
-    path::{Path, PathBuf},
-};
+use std::{fmt::Write as _, io::Read as _, path::Path};
 
+use super::tools::open_nofollow;
 use crate::{
     Error, Result,
-    run::{Run, Stage},
+    run::{Run, Stage, Toggle},
     stages::spec::Spec,
-    terms::{NOTICE_TEXT, REPORT_DISCLAIMER},
+    terms::{NOTICE_TEXT, README_DISCLAIMER},
     util::write_bytes_atomic,
 };
 
@@ -40,7 +38,13 @@ pub struct PostReport {
 /// Write the legal and community files into `<run>/build/`
 ///
 /// `LICENSE` and `NOTICE` are always rewritten, `README.md` is merged with any README the Build
-/// agent wrote, and the community files are written only when absent
+/// agent wrote (its `## License` and `## Disclaimer` sections are always set to the canonical
+/// text), and the community files are written only when absent. The caller must have stopped
+/// the builder first (the sandbox keeps it paused between commands), since the folder is
+/// otherwise writable by a process outside this one. As a second line of defense every file is
+/// checked for a symlink right before it is written, the README is opened without following a
+/// symlink, and writes go through a temp file and rename, which replaces a link instead of
+/// following it
 ///
 /// # Errors
 ///
@@ -74,7 +78,8 @@ pub fn write_post_files(run: &Run) -> Result<PostReport> {
     put(&build, "LICENSE", &license_text, &mut report)?;
     put(&build, "NOTICE", &notice(name, license), &mut report)?;
 
-    let readme = merge_readme(&build, name, license, &overview, &spec)?;
+    let self_host = options.toggles.contains(&Toggle::SelfHost);
+    let readme = merge_readme(&build, name, license, &overview, &spec, self_host)?;
     put(&build, "README.md", &readme, &mut report)?;
 
     let community = [
@@ -95,20 +100,26 @@ pub fn write_post_files(run: &Run) -> Result<PostReport> {
 
 fn refuse_symlinks(build: &Path) -> Result<()> {
     for file in OWNED {
-        let path = build.join(file);
-        if let Ok(meta) = path.symlink_metadata()
-            && meta.file_type().is_symlink()
-        {
-            return Err(Error::Sandbox(format!(
-                "refusing to write {file}: it is a symbolic link"
-            )));
-        }
+        refuse_symlink(&build.join(file), file)?;
+    }
+
+    Ok(())
+}
+
+fn refuse_symlink(path: &Path, file: &str) -> Result<()> {
+    if let Ok(meta) = path.symlink_metadata()
+        && meta.file_type().is_symlink()
+    {
+        return Err(Error::Sandbox(format!(
+            "refusing to write {file}: it is a symbolic link"
+        )));
     }
 
     Ok(())
 }
 
 fn put(build: &Path, file: &str, content: &str, report: &mut PostReport) -> Result<()> {
+    refuse_symlink(&build.join(file), file)?;
     write_bytes_atomic(&build.join(file), content.as_bytes())?;
     report.files_written.push(file.to_owned());
 
@@ -132,9 +143,7 @@ fn notice(name: &str, license: &str) -> String {
 }
 
 fn disclaimer_block() -> String {
-    format!(
-        "{DISCLAIMER_HEADING}\n\nThis project is an independent reimplementation, written with AI assistance from a behavioral specification. It is not affiliated with or endorsed by any other product. It is provided as is, without warranty of any kind. {REPORT_DISCLAIMER}\n"
-    )
+    format!("{DISCLAIMER_HEADING}\n\n{README_DISCLAIMER}\n")
 }
 
 fn license_block(license: &str) -> String {
@@ -142,7 +151,7 @@ fn license_block(license: &str) -> String {
 }
 
 /// The generated README body (without the License and Disclaimer sections)
-fn generated_body(name: &str, overview: &str, spec: &Spec) -> String {
+fn generated_body(name: &str, overview: &str, spec: &Spec, self_host: bool) -> String {
     let mut out = format!("# {name}\n\n");
 
     let description = description(overview);
@@ -162,9 +171,13 @@ fn generated_body(name: &str, overview: &str, spec: &Spec) -> String {
         out.push('\n');
     }
 
-    out.push_str(
-        "## Getting started\n\nCopy `.env.example` to `.env` and adjust the values, then start the stack:\n\n```sh\ndocker compose up\n```\n\n",
-    );
+    if self_host {
+        out.push_str(
+            "## Getting started\n\nCopy `.env.example` to `.env` and adjust the values, then start the stack:\n\n```sh\ndocker compose up\n```\n\n",
+        );
+    } else {
+        out.push_str("## Getting started\n\nSee the project's build and run scripts.\n\n");
+    }
 
     out
 }
@@ -193,9 +206,96 @@ fn description(overview: &str) -> String {
     paragraphs.join("\n\n")
 }
 
-fn has_heading(text: &str, heading: &str) -> bool {
-    text.lines()
-        .any(|line| line.trim_end().eq_ignore_ascii_case(heading))
+fn is_heading(line: &str, heading: &str) -> bool {
+    line.trim_end().eq_ignore_ascii_case(heading)
+}
+
+/// Whether `line` opens or closes a fenced code block
+fn is_fence(line: &str) -> bool {
+    let line = line.trim_start();
+
+    line.starts_with("```") || line.starts_with("~~~")
+}
+
+/// Whether `line` is a heading of level one or two, outside a code fence
+fn is_section_start(line: &str) -> bool {
+    line.starts_with("# ") || line.starts_with("## ") || line == "#" || line == "##"
+}
+
+/// Replace the body of every section titled `heading` with `block` (which carries its own
+/// heading), or append `block` when the text has no such section. Idempotent
+fn set_section(text: &str, heading: &str, block: &str) -> String {
+    let mut out = String::new();
+    let mut found = false;
+    let mut skipping = false;
+    let mut fenced = false;
+
+    for line in text.lines() {
+        let started = !fenced && is_section_start(line);
+
+        if started {
+            skipping = false;
+        }
+
+        if !fenced && is_heading(line, heading) {
+            // Keep only the first section; later ones with the same title are dropped
+            if !found {
+                found = true;
+                out = out.trim_end().to_owned();
+                out.push_str("\n\n");
+                out.push_str(block);
+                out.push('\n');
+            }
+            skipping = true;
+            continue;
+        }
+
+        if is_fence(line) {
+            fenced = !fenced;
+        }
+
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    if !found {
+        out = out.trim_end().to_owned();
+        out.push_str("\n\n");
+        out.push_str(block);
+    }
+
+    let mut out = out.trim_end().to_owned();
+
+    out.push('\n');
+
+    out
+}
+
+/// Read the README the agent wrote, without following a symlink
+fn read_existing_readme(path: &Path) -> Result<Option<String>> {
+    let mut file = match open_nofollow(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            if path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(Error::Sandbox(
+                    "refusing to read README.md: it is a symbolic link".to_owned(),
+                ));
+            }
+
+            return Err(err.into());
+        }
+    };
+    let mut text = String::new();
+
+    file.read_to_string(&mut text)?;
+
+    Ok(Some(text))
 }
 
 fn merge_readme(
@@ -204,27 +304,15 @@ fn merge_readme(
     license: &str,
     overview: &str,
     spec: &Spec,
+    self_host: bool,
 ) -> Result<String> {
-    let path: PathBuf = build.join("README.md");
-    let mut text = match std::fs::read_to_string(&path) {
-        Ok(existing) if !existing.trim().is_empty() => existing.trim_end().to_owned() + "\n",
-        Ok(_) => generated_body(name, overview, spec),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            generated_body(name, overview, spec)
-        }
-        Err(err) => return Err(err.into()),
+    let text = match read_existing_readme(&build.join("README.md"))? {
+        Some(existing) if !existing.trim().is_empty() => existing.trim_end().to_owned() + "\n",
+        _ => generated_body(name, overview, spec, self_host),
     };
+    let text = set_section(&text, LICENSE_HEADING, &license_block(license));
 
-    if !has_heading(&text, LICENSE_HEADING) {
-        text.push('\n');
-        text.push_str(&license_block(license));
-    }
-    if !has_heading(&text, DISCLAIMER_HEADING) {
-        text.push('\n');
-        text.push_str(&disclaimer_block());
-    }
-
-    Ok(text)
+    Ok(set_section(&text, DISCLAIMER_HEADING, &disclaimer_block()))
 }
 
 fn contributing(name: &str) -> String {

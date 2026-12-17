@@ -73,6 +73,9 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> crate::
 }
 
 /// Write `bytes` to `path` atomically, with the same guarantees as [`write_json_atomic`]
+///
+/// The rename replaces `path` itself, so a symlink at `path` is replaced rather than followed. On
+/// unix the file gets mode 0644
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -81,6 +84,17 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
 
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
+
+    // The temp file is private (0600); published files get normal modes. Set before the rename so
+    // the final path never shows the private mode
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|err| err.error)?;
 
@@ -92,7 +106,7 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{now_rfc3339, sha256_hex, write_json_atomic};
+    use super::{now_rfc3339, sha256_hex, write_bytes_atomic, write_json_atomic};
 
     #[test]
     fn sha256_hex_matches_known_vector() {
@@ -159,5 +173,36 @@ mod tests {
 
         assert_eq!(super::format_rfc3339(at), "2026-12-17T15:30:05Z");
         assert_eq!(super::format_run_stamp(at), "20261217-153005");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_bytes_get_normal_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+
+        write_bytes_atomic(&path, b"hello").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_replaces_a_symlink_instead_of_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        let path = dir.path().join("link.txt");
+
+        std::fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        write_bytes_atomic(&path, b"new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
     }
 }

@@ -1151,6 +1151,7 @@ mod tests {
                 canaries: Vec::new(),
                 allowed_names: Vec::new(),
                 allow_partial_leak_corpus: false,
+                max_build_tokens: None,
             },
             completed: Vec::new(),
             terms_version: "1".to_owned(),

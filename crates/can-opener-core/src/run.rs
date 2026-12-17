@@ -131,6 +131,10 @@ pub struct RunOptions {
     /// Let Filter pass when the size cap trimmed the study material it compares against
     #[serde(default)]
     pub allow_partial_leak_corpus: bool,
+    /// Most input plus output tokens the Build stage may use across all its passes; a default
+    /// applies when unset
+    #[serde(default)]
+    pub max_build_tokens: Option<u64>,
 }
 
 /// Optional behavior changes applied to the rebuild
@@ -440,6 +444,7 @@ mod tests {
             canaries: Vec::new(),
             allowed_names: Vec::new(),
             allow_partial_leak_corpus: false,
+            max_build_tokens: None,
         }
     }
 

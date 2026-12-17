@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ pub(super) fn tools(
     build_dir: PathBuf,
     sandbox: Arc<dyn BuildSandbox>,
     unsafe_seen: Arc<AtomicUsize>,
+    flagged: Arc<Mutex<Vec<String>>>,
 ) -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(ReadSpecSection { dir: spec_dir }),
@@ -50,6 +51,7 @@ pub(super) fn tools(
         Box::new(RunCommand {
             sandbox,
             unsafe_seen,
+            flagged,
         }),
     ]
 }
@@ -442,6 +444,26 @@ impl Tool for WriteFile {
 struct RunCommand {
     sandbox: Arc<dyn BuildSandbox>,
     unsafe_seen: Arc<AtomicUsize>,
+    flagged: Arc<Mutex<Vec<String>>>,
+}
+
+/// Most characters of a flagged command kept in the report
+const MAX_FLAGGED_CHARS: usize = 200;
+
+/// Most flagged commands kept in the report
+const MAX_FLAGGED: usize = 50;
+
+/// Whether `command` searches or looks up a package registry, which could be a way to find the
+/// original; such commands are recorded for the reviewer, never blocked
+pub(super) fn is_registry_lookup(command: &str) -> bool {
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:npm\s+(?:search|view)|cargo\s+search|pip3?\s+download|go\s+list\s+-m)\b",
+        )
+        .expect("registry lookup pattern is valid")
+    });
+
+    PATTERN.is_match(command)
 }
 
 #[async_trait::async_trait]
@@ -466,6 +488,18 @@ impl Tool for RunCommand {
         let Some(command) = input["command"].as_str().filter(|c| !c.trim().is_empty()) else {
             return ToolOutput::Error("command is required".to_owned());
         };
+
+        if is_registry_lookup(command) {
+            let mut flagged = self
+                .flagged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shown: String = command.chars().take(MAX_FLAGGED_CHARS).collect();
+
+            if flagged.len() < MAX_FLAGGED && !flagged.contains(&shown) {
+                flagged.push(shown);
+            }
+        }
 
         let result = match self.sandbox.exec(command, RUN_TIMEOUT).await {
             Ok(result) => result,

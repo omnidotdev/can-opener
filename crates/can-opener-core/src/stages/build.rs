@@ -11,8 +11,8 @@ mod tools;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use regex::Regex;
 use serde_json::json;
@@ -23,7 +23,7 @@ use crate::model::{Effort, Provider, Usage};
 use crate::run::{Run, Stage, Toggle};
 use crate::sandbox::{ExecResult, Sandbox};
 use crate::stages::filter;
-use crate::stages::spec::Spec;
+use crate::stages::spec::{SECTIONS, Spec};
 use crate::stages::stacks::{self, ResolvedStack};
 use crate::util::{now_rfc3339, sha256_hex, write_json_atomic};
 use crate::{Error, Result};
@@ -34,7 +34,10 @@ const SYSTEM_PROMPT: &str = include_str!("prompts/build.md");
 const MAX_FIX_ROUNDS: usize = 2;
 
 /// Most requests the Build agent may send in one call
-const MAX_TURNS: usize = 600;
+const MAX_TURNS: usize = 300;
+
+/// Input plus output tokens all passes together may use when the run sets no budget
+pub const DEFAULT_MAX_BUILD_TOKENS: u64 = 20_000_000;
 
 /// Marker the reviewer's approval is saved in, relative to the filter working folder
 const APPROVAL_FILE: &str = "REVIEW.approved";
@@ -181,12 +184,18 @@ pub struct BuildReport {
     pub leak_rounds: usize,
     /// Files the post-step wrote
     pub post_files: Vec<String>,
+    /// Model usage summed over the stage
+    #[serde(default)]
+    pub usage: Usage,
+    /// Commands that searched or looked up a package registry, for the reviewer
+    #[serde(default)]
+    pub flagged_commands: Vec<String>,
 }
 
 /// Record that a person reviewed the items the Filter stage left in `REVIEW.md`
 ///
-/// The approval is tied to the notes as they are now: if Filter runs again or the notes change,
-/// the approval no longer counts
+/// The approval is tied to the notes and every spec section as they are now: if Filter runs
+/// again or any of them changes, the approval no longer counts
 ///
 /// # Errors
 ///
@@ -200,19 +209,20 @@ pub fn approve_review(run: &Run, name: &str) -> Result<()> {
     }
 
     let work = run.filter_dir()?;
+    let spec_dir = run.dir(Stage::Filter)?;
 
     write_json_atomic(
         &work.join(APPROVAL_FILE),
         &json!({
             "name": name,
             "at": now_rfc3339(),
-            "notes_sha256": notes_hash(&work),
+            "review_sha256": review_hash(&work, &spec_dir),
         }),
     )
 }
 
-/// Whether the current review notes were approved
-fn review_approved(work: &Path) -> bool {
+/// Whether the current review notes and spec were approved
+fn review_approved(work: &Path, spec_dir: &Path) -> bool {
     let Ok(bytes) = std::fs::read(work.join(APPROVAL_FILE)) else {
         return false;
     };
@@ -220,14 +230,24 @@ fn review_approved(work: &Path) -> bool {
         return false;
     };
 
-    value["notes_sha256"].as_str() == Some(notes_hash(work).as_str())
+    value["review_sha256"].as_str() == Some(review_hash(work, spec_dir).as_str())
         && value["name"].as_str().is_some_and(|name| !name.is_empty())
 }
 
-fn notes_hash(work: &Path) -> String {
-    let notes = std::fs::read(work.join(leak::REVIEW_FILE)).unwrap_or_default();
+/// Hash of `REVIEW.md` and every spec section, each framed by name and length
+fn review_hash(work: &Path, spec_dir: &Path) -> String {
+    let mut all = Vec::new();
+    let files =
+        std::iter::once((leak::REVIEW_FILE, work)).chain(SECTIONS.map(|name| (name, spec_dir)));
 
-    sha256_hex(&notes)
+    for (name, dir) in files {
+        let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
+
+        all.extend_from_slice(format!("{name}\0{}\0", bytes.len()).as_bytes());
+        all.extend_from_slice(&bytes);
+    }
+
+    sha256_hex(&all)
 }
 
 /// Build the app from the clean spec
@@ -239,7 +259,8 @@ fn notes_hash(work: &Path) -> String {
 /// are recorded, the post-step writes the license and community files, and
 /// `<run>/build-report.json` is written. Test failures do not block the stage (Verify judges
 /// parity); the stage is done when the agent finished, the output is free of names and markers,
-/// and the post-step succeeded. The sandbox is always torn down
+/// and the post-step succeeded. The sandbox is always torn down (a panic is covered by the
+/// sandbox's `Drop`, which this function relies on)
 ///
 /// # Errors
 ///
@@ -256,7 +277,9 @@ pub async fn run(
 
     let work = run.filter_dir()?;
 
-    if filter::needs_review(run)? && !review_approved(&work) {
+    let spec_dir = run.dir(Stage::Filter)?;
+
+    if filter::needs_review(run)? && !review_approved(&work, &spec_dir) {
         return Err(stage_error(
             "the Filter stage left items for review; review them and approve the review first",
         ));
@@ -270,13 +293,13 @@ pub async fn run(
     };
 
     stack.validate()?;
+    check_agent_inputs(run, &stack, &spec_dir)?;
     run.invalidate_from(Stage::Build)?;
 
     let build = run.dir(Stage::Build)?;
 
     clear_build(run, &build)?;
 
-    let spec_dir = run.dir(Stage::Filter)?;
     let sandbox: Arc<dyn BuildSandbox> = Arc::from(
         sandbox_factory
             .start(&run.state.id, &stack, &spec_dir, &build)
@@ -291,7 +314,10 @@ pub async fn run(
 
             Ok(outcome)
         }
-        (Ok(_), Err(error)) | (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(teardown)) => Err(stage_error(format!(
+            "{error}; the sandbox cleanup also failed: {teardown}"
+        ))),
     }
 }
 
@@ -308,6 +334,7 @@ async fn build_inner(
     let names = leak::forbidden_names(run)?;
     let canaries = run.state.options.canaries.clone();
     let unsafe_seen = Arc::new(AtomicUsize::new(0));
+    let flagged = Arc::new(Mutex::new(Vec::new()));
 
     let mut agent = Agent::new(
         Stage::Build,
@@ -318,10 +345,17 @@ async fn build_inner(
             build.to_path_buf(),
             Arc::clone(sandbox),
             Arc::clone(&unsafe_seen),
+            Arc::clone(&flagged),
         ),
         Effort::High,
         run.transcripts_dir()?,
-    )?;
+    )?
+    .with_token_budget(
+        run.state
+            .options
+            .max_build_tokens
+            .unwrap_or(DEFAULT_MAX_BUILD_TOKENS),
+    );
 
     agent.max_turns = MAX_TURNS;
 
@@ -335,49 +369,32 @@ async fn build_inner(
         .await?
         .usage;
     let leak_path = run.root.join(LEAK_FILE);
-    let mut rounds = 0;
+    let rounds = fix_leaks(
+        &agent,
+        &mut conversation,
+        build,
+        &Markers {
+            names: &names,
+            canaries: &canaries,
+            leak_path: &leak_path,
+        },
+        &mut usage,
+    )
+    .await?;
 
-    loop {
-        let findings = leak::check_texts(&text_files(build).texts, &names, &canaries);
-
-        write_json_atomic(
-            &leak_path,
-            &json!({ "findings": findings, "rounds": rounds }),
-        )?;
-
-        if findings.is_empty() {
-            break;
-        }
-
-        if rounds >= MAX_FIX_ROUNDS {
-            return Err(stage_error(format!(
-                "the build output still holds the original's names or planted markers after \
-                 {MAX_FIX_ROUNDS} fix rounds ({}); details in {}",
-                leak::count_kinds(&findings),
-                leak_path.display()
-            )));
-        }
-
-        rounds += 1;
-
-        let outcome = agent
-            .continue_with(&mut conversation, &fix_task(&findings))
-            .await?;
-
-        usage.input_tokens += outcome.usage.input_tokens;
-        usage.output_tokens += outcome.usage.output_tokens;
-        usage.cache_read_input_tokens += outcome.usage.cache_read_input_tokens;
-        usage.cache_creation_input_tokens += outcome.usage.cache_creation_input_tokens;
-    }
-
-    let tested = sandbox.exec(&stack.test_cmd, tools::RUN_TIMEOUT).await?;
-    let tests = TestsReport {
-        command: stack.test_cmd.clone(),
-        passed: tested.exit_code == 0 && !tested.timed_out,
-        exit_code: tested.exit_code,
-        timed_out: tested.timed_out,
-    };
+    let (tests, tested_unsafe) = run_tests(sandbox.as_ref(), &stack.test_cmd).await?;
     let collected = text_files(build);
+
+    // The test run may have written files after the last check
+    check_after_tests(
+        &collected.texts,
+        &Markers {
+            names: &names,
+            canaries: &canaries,
+            leak_path: &leak_path,
+        },
+    )?;
+
     let missing = missing_feature_tests(
         &features
             .iter()
@@ -385,11 +402,17 @@ async fn build_inner(
             .collect::<Vec<_>>(),
         &collected.texts,
     );
+
+    // The builder is paused between commands (the sandbox pauses it after every exec), so
+    // nothing writes the folder while the post-step and the final scans run
     let post = post::write_post_files(run)?;
+
+    check_post_output(build, &post.files_written, &names, &canaries, &leak_path)?;
+
     let files = text_files(build).files;
     let scan = Sandbox::scan_build_dir(build).err().map(|e| e.to_string());
 
-    unsafe_seen.fetch_max(tested.unsafe_entries, Ordering::SeqCst);
+    unsafe_seen.fetch_max(tested_unsafe, Ordering::SeqCst);
 
     write_json_atomic(
         &run.root.join(REPORT_FILE),
@@ -404,6 +427,11 @@ async fn build_inner(
             stack_summary: stack.summary.clone(),
             leak_rounds: rounds,
             post_files: post.files_written,
+            usage,
+            flagged_commands: flagged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         },
     )?;
 
@@ -416,12 +444,119 @@ async fn build_inner(
     })
 }
 
-/// Feature ids that no text file names with an `F<n>` token
+/// What the output must be free of, and where the findings go
+struct Markers<'a> {
+    names: &'a leak::ForbiddenNames,
+    canaries: &'a [String],
+    leak_path: &'a Path,
+}
+
+/// Check the build output and send findings back to the agent, up to [`MAX_FIX_ROUNDS`] times
+///
+/// Returns the fix rounds used
+async fn fix_leaks(
+    agent: &Agent<'_>,
+    conversation: &mut crate::agent::Conversation,
+    build: &Path,
+    markers: &Markers<'_>,
+    usage: &mut Usage,
+) -> Result<usize> {
+    let mut rounds = 0;
+
+    loop {
+        let findings = leak::check_texts(&text_files(build).texts, markers.names, markers.canaries);
+
+        write_json_atomic(
+            markers.leak_path,
+            &json!({ "findings": findings, "rounds": rounds }),
+        )?;
+
+        if findings.is_empty() {
+            return Ok(rounds);
+        }
+
+        if rounds >= MAX_FIX_ROUNDS {
+            return Err(stage_error(format!(
+                "the build output still holds the original's names or planted markers after \
+                 {MAX_FIX_ROUNDS} fix rounds ({}); details in {}",
+                leak::count_kinds(&findings),
+                markers.leak_path.display()
+            )));
+        }
+
+        rounds += 1;
+
+        let outcome = agent
+            .continue_with(conversation, &fix_task(&findings))
+            .await?;
+
+        add_usage(usage, &outcome.usage);
+    }
+}
+
+/// Run the stack's test command once and report it, with the entries the sandbox flagged
+async fn run_tests(sandbox: &dyn BuildSandbox, command: &str) -> Result<(TestsReport, usize)> {
+    let tested = sandbox.exec(command, tools::RUN_TIMEOUT).await?;
+
+    Ok((
+        TestsReport {
+            command: command.to_owned(),
+            passed: tested.exit_code == 0 && !tested.timed_out,
+            exit_code: tested.exit_code,
+            timed_out: tested.timed_out,
+        },
+        tested.unsafe_entries,
+    ))
+}
+
+/// Fail when the test run left names or markers in the build output
+fn check_after_tests(texts: &[(String, String)], markers: &Markers<'_>) -> Result<()> {
+    let late = leak::check_texts(texts, markers.names, markers.canaries);
+
+    if late.is_empty() {
+        return Ok(());
+    }
+
+    write_json_atomic(
+        markers.leak_path,
+        &json!({ "findings": late, "after_tests": true }),
+    )?;
+
+    Err(stage_error(format!(
+        "the test run left the original's names or planted markers in the build output ({}); \
+         details in {}",
+        leak::count_kinds(&late),
+        markers.leak_path.display()
+    )))
+}
+
+/// Whether `path` is a test file, by folder (`test`, `tests`, `spec`, `__tests__`) or by a file
+/// name that holds `test` or `spec`
+fn is_test_file(path: &str) -> bool {
+    static FOLDER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(^|/)(tests?|spec|__tests__)/").expect("test folder pattern is valid")
+    });
+
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+
+    FOLDER.is_match(path) || name.contains("test") || name.contains("spec")
+}
+
+/// Feature ids that no test file names with an `F<n>` token
+///
+/// Only files that look like tests count, so a README mention does not. A token is `F` and
+/// digits as a whole word or followed by an underscore (`f3_rejects`), and not part of a hex
+/// color such as `#F5F5F5`
 fn missing_feature_tests(ids: &[&str], texts: &[(String, String)]) -> Vec<String> {
-    let token = Regex::new(r"(?:^|[^A-Z0-9])F(\d+)").expect("feature token pattern is valid");
+    let token =
+        Regex::new(r"(?i)(?:^|[^\w#])f(\d+)(?:_|\b)").expect("feature token pattern is valid");
     let mut found = std::collections::HashSet::new();
 
-    for (_, text) in texts {
+    for (path, text) in texts {
+        if !is_test_file(path) {
+            continue;
+        }
+
         for captures in token.captures_iter(text) {
             found.insert(format!("F{}", &captures[1]));
         }
@@ -431,6 +566,93 @@ fn missing_feature_tests(ids: &[&str], texts: &[(String, String)]) -> Vec<String
         .filter(|id| !found.contains(**id))
         .map(|id| (*id).to_owned())
         .collect()
+}
+
+/// Add `more` to `total`
+const fn add_usage(total: &mut Usage, more: &Usage) {
+    total.input_tokens += more.input_tokens;
+    total.output_tokens += more.output_tokens;
+    total.cache_read_input_tokens += more.cache_read_input_tokens;
+    total.cache_creation_input_tokens += more.cache_creation_input_tokens;
+}
+
+/// Everything the Build agent will be told that does not come from the spec tools: the stack,
+/// the new name, the toggles, and every spec section. A forbidden name or planted marker in any
+/// of it fails the stage before the sandbox starts, with no fix round
+fn check_agent_inputs(run: &Run, stack: &ResolvedStack, spec_dir: &Path) -> Result<()> {
+    let options = &run.state.options;
+    let names = leak::forbidden_names(run)?;
+    let mut texts: Vec<(String, String)> = vec![
+        ("stack summary".to_owned(), stack.summary.clone()),
+        ("stack guidance".to_owned(), stack.guidance.clone()),
+        ("stack test command".to_owned(), stack.test_cmd.clone()),
+        ("stack notes".to_owned(), stack.notes.join("\n")),
+        ("new name".to_owned(), options.new_name.clone()),
+        (
+            "toggles".to_owned(),
+            options
+                .toggles
+                .iter()
+                .map(|toggle| toggle_text(*toggle))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    ];
+
+    for (name, content) in Spec::read(spec_dir)?.sections {
+        texts.push((name, content));
+    }
+
+    let findings = leak::check_texts(&texts, &names, &options.canaries);
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+
+    let places: std::collections::BTreeSet<&str> =
+        findings.iter().map(|f| f.file.as_str()).collect();
+
+    Err(stage_error(format!(
+        "the input to the Build agent holds the original's names or planted markers ({}) in: {}; \
+         fix the stack, the name, or the spec and run Build again",
+        leak::count_kinds(&findings),
+        places.into_iter().collect::<Vec<_>>().join(", ")
+    )))
+}
+
+/// Check what the post-step wrote for the original's names and planted markers
+fn check_post_output(
+    build: &Path,
+    written: &[String],
+    names: &leak::ForbiddenNames,
+    canaries: &[String],
+    leak_path: &Path,
+) -> Result<()> {
+    let mut texts = Vec::new();
+
+    for file in written {
+        let text = std::fs::read_to_string(build.join(file)).unwrap_or_default();
+
+        texts.push((file.clone(), text));
+    }
+
+    let findings = leak::check_texts(&texts, names, canaries);
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+
+    write_json_atomic(
+        leak_path,
+        &json!({ "findings": findings, "post_step": true }),
+    )?;
+
+    Err(stage_error(format!(
+        "the files written after the build (license, readme, community files) hold the original's \
+         names or planted markers ({}); details in {}",
+        leak::count_kinds(&findings),
+        leak_path.display()
+    )))
 }
 
 fn fix_task(findings: &[LeakFinding]) -> String {
@@ -471,23 +693,28 @@ fn system_prompt(run: &Run, stack: &ResolvedStack) -> String {
     }
 
     for toggle in &options.toggles {
-        prompt.push_str(match toggle {
-            Toggle::NoTelemetry => {
-                "- no-telemetry: no analytics, telemetry, error beacons, or third-party \
-                 tracking of any kind\n"
-            }
-            Toggle::Offline => {
-                "- offline: no runtime network calls except to the app's own backend; bundle \
-                 every asset, font, and script\n"
-            }
-            Toggle::SelfHost => {
-                "- self-host: `docker compose up` must work; ship a `docker-compose.yml` and \
-                 an `.env.example`\n"
-            }
-        });
+        prompt.push_str(toggle_text(*toggle));
+        prompt.push('\n');
     }
 
     prompt
+}
+
+const fn toggle_text(toggle: Toggle) -> &'static str {
+    match toggle {
+        Toggle::NoTelemetry => {
+            "- no-telemetry: no analytics, telemetry, error beacons, or third-party tracking \
+             of any kind"
+        }
+        Toggle::Offline => {
+            "- offline: no runtime network calls except to the app's own backend; bundle every \
+             asset, font, and script"
+        }
+        Toggle::SelfHost => {
+            "- self-host: `docker compose up` must work; ship a `docker-compose.yml` and an \
+             `.env.example`"
+        }
+    }
 }
 
 /// Text files of a build folder, for the checks
@@ -596,10 +823,25 @@ fn clear_build(run: &Run, build: &Path) -> Result<()> {
     for entry in std::fs::read_dir(&target)? {
         let path = entry?.path();
 
-        if std::fs::symlink_metadata(&path)?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
+        let removed = if std::fs::symlink_metadata(&path)?.is_dir() {
+            std::fs::remove_dir_all(&path)
         } else {
-            std::fs::remove_file(&path)?;
+            std::fs::remove_file(&path)
+        };
+
+        if let Err(err) = removed {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                return Err(stage_error(format!(
+                    "cannot remove {} from the old build: permission denied (files made by a \
+                     container as another user, which should be rare now that the builder runs \
+                     as the host user); remove the build folder {} with sufficient permissions \
+                     and run Build again",
+                    path.display(),
+                    target.display()
+                )));
+            }
+
+            return Err(err.into());
         }
     }
 

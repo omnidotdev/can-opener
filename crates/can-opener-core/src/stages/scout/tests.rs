@@ -30,6 +30,7 @@ fn make_run(root: &Path, target: Target) -> Run {
                 canaries: Vec::new(),
                 allowed_names: Vec::new(),
                 allow_partial_leak_corpus: false,
+                max_build_tokens: None,
             },
             completed: Vec::new(),
             terms_version: TERMS_VERSION.to_owned(),
