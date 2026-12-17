@@ -10,6 +10,9 @@ pub enum Error {
     /// The user declined a required attestation
     #[error("attestation declined")]
     AttestationDeclined,
+    /// The rebuild target could not be classified
+    #[error("invalid target: {0}")]
+    InvalidTarget(String),
     /// A policy check blocked the run
     #[error("blocked: {0}")]
     Blocked(String),
