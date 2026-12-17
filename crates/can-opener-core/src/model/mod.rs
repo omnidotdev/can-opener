@@ -1,6 +1,8 @@
 //! Model providers
 
 pub mod messages;
+pub mod mock;
+pub mod openai;
 mod sse;
 
 /// Which model API a run talks to
@@ -204,7 +206,7 @@ impl Credentials {
     }
 }
 
-/// Build the provider for a config (`OpenaiCompatible` returns an error until Task 2.3 lands)
+/// Build the provider for a config
 ///
 /// # Errors
 ///
@@ -218,16 +220,15 @@ pub fn provider_for(
         ProviderKind::Anthropic | ProviderKind::Synapse => Ok(Box::new(
             messages::MessagesClient::new(config, credentials)?,
         )),
-        ProviderKind::OpenaiCompatible => Err(crate::Error::Config(
-            "the openai_compatible provider is not supported yet".to_owned(),
-        )),
+        ProviderKind::OpenaiCompatible => {
+            Ok(Box::new(openai::OpenaiClient::new(config, &credentials)?))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Credentials, Effort, ModelConfig, ProviderKind, Secret, Usage, provider_for};
-    use crate::Error;
 
     #[test]
     fn default_config_targets_anthropic_with_fallbacks() {
@@ -333,16 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn provider_for_openai_compatible_is_not_supported_yet() {
+    fn provider_for_openai_compatible_needs_no_credentials() {
         let config = ModelConfig {
             provider: ProviderKind::OpenaiCompatible,
+            base_url: "http://localhost:8080".to_owned(),
+            model: "local-model".to_owned(),
             ..ModelConfig::default()
         };
 
-        assert!(matches!(
-            provider_for(&config, key()),
-            Err(Error::Config(_))
-        ));
+        let provider = provider_for(&config, Credentials::None).unwrap();
+
+        assert_eq!(provider.id(), "openai-compatible:local-model");
     }
 
     #[test]

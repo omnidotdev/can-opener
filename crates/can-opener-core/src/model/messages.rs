@@ -14,10 +14,10 @@ use crate::{Error, Result};
 const API_VERSION: &str = "2023-06-01";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MAX_TOKENS: u32 = 64_000;
-const MAX_RETRIES: u32 = 3;
+pub(super) const MAX_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const OVERLOADED_STATUS: u16 = 529;
 // An error body is read only far enough to find its message
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -188,7 +188,7 @@ impl MessagesClient {
 
 /// How a request attempt ended, for the retry decision
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     Status(u16),
     Connect,
     Timeout,
@@ -199,7 +199,7 @@ enum Outcome {
 ///
 /// 429 and 529 are rate limits and overload; of the 5xx only the gateway and availability codes
 /// are transient (501 and 505 will never succeed on a repeat)
-const fn should_retry(outcome: Outcome) -> bool {
+pub(super) const fn should_retry(outcome: Outcome) -> bool {
     match outcome {
         Outcome::Status(status) => {
             matches!(status, 429 | 500 | 502 | 503 | 504 | OVERLOADED_STATUS)
@@ -211,7 +211,11 @@ const fn should_retry(outcome: Outcome) -> bool {
 
 /// Delay before retry number `attempt` (from zero): the server's `retry-after` when given, else
 /// `base` doubled per attempt, never past [`MAX_RETRY_AFTER`]
-fn backoff_delay(base: Duration, attempt: u32, retry_after: Option<Duration>) -> Duration {
+pub(super) fn backoff_delay(
+    base: Duration,
+    attempt: u32,
+    retry_after: Option<Duration>,
+) -> Duration {
     retry_after
         .unwrap_or_else(|| base.saturating_mul(1_u32.checked_shl(attempt).unwrap_or(u32::MAX)))
         .min(MAX_RETRY_AFTER)
@@ -226,7 +230,7 @@ fn messages_url(base: &str) -> String {
 }
 
 /// Read at most [`MAX_ERROR_BODY_BYTES`] of an error response body as lossy text
-async fn read_capped(response: reqwest::Response) -> String {
+pub(super) async fn read_capped(response: reqwest::Response) -> String {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
 
@@ -310,7 +314,7 @@ fn headers(credentials: Credentials, fallbacks: bool) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+pub(super) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let seconds: u64 = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -322,7 +326,7 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
 }
 
-fn error_message(body: &str, status: reqwest::StatusCode) -> String {
+pub(super) fn error_message(body: &str, status: reqwest::StatusCode) -> String {
     let parsed = serde_json::from_str::<Value>(body).ok();
 
     if let Some(message) = parsed
