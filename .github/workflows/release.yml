@@ -67,6 +67,10 @@ jobs:
     if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
     timeout-minutes: 20
+    # job-level so step `if:` conditions can see whether the optional secrets exist
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Get version from Cargo.toml
@@ -164,8 +168,6 @@ jobs:
             git push
           fi
       - name: Publish to AUR
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         if: env.AUR_SSH_PRIVATE_KEY != ''
         run: |
           VERSION="${{ steps.version.outputs.version }}"
@@ -234,3 +236,9 @@ jobs:
           publish_aur "omnidotdev-can-opener-bin"
 
           rm -f ~/.ssh/aur
+      - name: Set up Rust for crates.io
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        uses: dtolnay/rust-toolchain@stable
+      - name: Publish to crates.io
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish --locked

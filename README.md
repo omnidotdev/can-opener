@@ -3,11 +3,11 @@
 
   <h1 align="center">can-opener</h1>
 
-[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/armory/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
+[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/products/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
 
 </div>
 
-**can-opener** is a command-line tool that converts closed-source projects into FOSS-ready repositories. Pop the lid on closed source.
+**can-opener** turns a closed-source project into a FOSS-ready repository in one command. It finds and redacts secrets (in files and across git history), strips proprietary code, adds a license with SPDX headers, writes community health files, scaffolds CI, and scores how ready the project is to publish.
 
 ## Installation
 
@@ -17,6 +17,8 @@
 | All | [crates.io](https://crates.io/crates/can-opener) | `cargo install can-opener` |
 | macOS / Linux | [Homebrew](https://github.com/omnidotdev/homebrew-tap/blob/master/Formula/can-opener.rb) | `brew install omnidotdev/tap/can-opener` |
 | Arch Linux | [AUR](https://aur.archlinux.org/packages/omnidotdev-can-opener) / [AUR (bin)](https://aur.archlinux.org/packages/omnidotdev-can-opener-bin) | `paru -S omnidotdev-can-opener` or `paru -S omnidotdev-can-opener-bin` |
+
+`git` must be on your `PATH` for history scanning and rewriting.
 
 ### Build from source
 
@@ -30,8 +32,59 @@ cargo build --release
 ## Quick Start
 
 ```sh
-can-opener --help
+can-opener check                               # score readiness, list findings (exits 1 below the minimum)
+can-opener init                                # write .can-opener.toml with detected defaults
+can-opener open --dry-run                      # preview every change as a unified diff
+can-opener open --output ../my-project-public  # produce a clean copy, history included
 ```
+
+Work on a copy with `--output` so the private repository is never modified. Publish the result to a new remote.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `check` | Scores readiness from 0 to 100: secrets in files and past commits, committed env files, license, SPDX headers, community files, README, CI, proprietary markers, internal domains. `--json` for machines, `--min-score` to gate CI |
+| `open` | Runs `redact`, `sanitize`, `license`, `community`, `readme`, `ci`, commits the result, then runs `history`. `--skip history,readme` to leave steps out |
+| `redact` | Removes files with a `@proprietary` comment, strips `@proprietary-start` / `@proprietary-end` blocks, and deletes `exclude_dirs` |
+| `sanitize` | Replaces detected secrets with `REDACTED`, turns `.env` / `.env.local` into `.env.example`, removes private key files, and rewrites internal domains |
+| `license` | Writes the license file (13 SPDX licenses), syncs `Cargo.toml` / `package.json` / `pyproject.toml`, and adds or updates SPDX headers |
+| `community` | Adds `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `SECURITY.md`, and issue and pull request templates |
+| `readme` | Scaffolds a README from `Cargo.toml`, `package.json`, `pyproject.toml`, or `go.mod` |
+| `ci` | Adds a GitHub Actions workflow for each detected stack (Rust, Node, Python, Go) plus a readiness gate that runs `can-opener check` |
+| `history` | Rewrites every commit to scrub secrets and internal domains, remap author emails, and drop removed paths, or squashes to one fresh commit. Writes a backup bundle first |
+| `init` | Creates `.can-opener.toml` interactively (`--yes` accepts detected defaults) |
+
+Every command that changes files accepts `--dry-run`. Global flags: `-C <dir>`, `--config <path>`, `--quiet`, `--no-color`.
+
+## Configuration
+
+```toml
+[license]
+spdx = "Apache-2.0"
+holder = "Acme Corp"
+headers = true
+
+[sanitize]
+internal_domains = ["corp.acme.com"]
+patterns = ["ACME_[A-Z0-9]{32}"]
+
+[redact]
+markers = ["@proprietary"]
+exclude_dirs = ["internal/"]
+
+[community]
+contact = "oss@acme.dev"
+
+[history]
+fresh = false
+author_map = { "@corp.acme.com" = "@acme.dev" }
+
+[check]
+min_score = 80
+```
+
+Add `can-opener:ignore` to a line to silence a known false positive. A config that lists internal domains or identities is kept on disk but left out of the published tree.
 
 ## Development
 
@@ -81,7 +134,7 @@ bun run version  # syncs `package.json` version to `Cargo.toml`
    - `aarch64-unknown-linux-gnu`
    - `x86_64-apple-darwin`
    - `aarch64-apple-darwin`
-5. **Manually** publish to crates.io: `cargo publish`
+5. The same release publishes to crates.io, Homebrew, and the AUR
 
 ## Ecosystem
 

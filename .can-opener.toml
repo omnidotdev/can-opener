@@ -1,0 +1,16 @@
+# Can-Opener checks itself on every pull request
+# Docs: https://docs.omni.dev/products/can-opener
+
+[license]
+spdx = "Apache-2.0"
+holder = "Omni LLC"
+headers = false
+
+[community]
+# Provided org-wide by github.com/omnidotdev/.github
+code_of_conduct = false
+contributing = false
+security = false
+
+[check]
+min_score = 90

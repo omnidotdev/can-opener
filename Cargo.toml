@@ -2,7 +2,7 @@
 name = "can-opener"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["Omni <team@omni.dev>"]
 description = "Pop the lid on closed source"
 license = "Apache-2.0"
@@ -11,14 +11,24 @@ homepage = "https://can-opener.omni.dev"
 keywords = ["cli", "open-source", "foss", "licensing", "compliance"]
 categories = ["command-line-utilities", "development-tools"]
 readme = "README.md"
+exclude = [".changeset", ".github", ".husky", "misc", "scripts", "biome.jsonc", "bun.lock", "package.json", "renovate.json"]
 
 [[bin]]
 name = "can-opener"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-thiserror = "2"
+console = "0.16"
+dialoguer = { version = "0.12", default-features = false }
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+toml = "0.9"
 
 [profile.release]
 lto = true
@@ -39,4 +49,7 @@ multiple_crate_versions = "allow"
 cargo_common_metadata = "allow"
 
 [dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
 cargo-husky = { version = "1", default-features = false, features = ["precommit-hook", "run-cargo-fmt", "run-cargo-clippy", "run-cargo-test"] }
