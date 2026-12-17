@@ -78,6 +78,8 @@ pub struct SandboxOptions {
     pub max_work_bytes: u64,
     /// How long to wait for the proxy to accept connections
     pub ready_timeout: Duration,
+    /// Folder mounted read-only at `/sample` in the builder, for the importer check of Verify
+    pub sample_dir: Option<PathBuf>,
 }
 
 impl Default for SandboxOptions {
@@ -87,6 +89,7 @@ impl Default for SandboxOptions {
             cpus: "4".to_owned(),
             max_work_bytes: DEFAULT_WORK_CAP,
             ready_timeout: READY_TIMEOUT,
+            sample_dir: None,
         }
     }
 }
@@ -844,6 +847,19 @@ fn builder_run_args(
             "type=bind,src={},dst=/work",
             validate_mount_path(build_dir)?
         ),
+    ]);
+
+    if let Some(sample) = &options.sample_dir {
+        args.extend([
+            "--mount".to_owned(),
+            format!(
+                "type=bind,src={},dst=/sample,readonly",
+                validate_mount_path(sample)?
+            ),
+        ]);
+    }
+
+    args.extend([
         "-w".to_owned(),
         "/work".to_owned(),
         "--read-only".to_owned(),
@@ -1245,7 +1261,7 @@ fn open_up_files(_dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use super::{
@@ -1356,6 +1372,38 @@ mod tests {
 
         assert!(!podman.contains(&"--user".to_owned()));
         assert!(podman.join(" ").contains("--memory 2g --memory-swap 2g"));
+    }
+
+    #[test]
+    fn a_sample_mounts_read_only_and_only_when_given() {
+        let plain = builder(None, &SandboxOptions::default()).join(" ");
+
+        assert!(!plain.contains("/sample"));
+
+        let with = builder(
+            None,
+            &SandboxOptions {
+                sample_dir: Some(PathBuf::from("/home/me/sample")),
+                ..SandboxOptions::default()
+            },
+        )
+        .join(" ");
+
+        assert!(with.contains("--mount type=bind,src=/home/me/sample,dst=/sample,readonly"));
+
+        let bad = builder_run_args(
+            "r1",
+            &stack("rust:1", &[]),
+            Path::new("/tmp/spec"),
+            Path::new("/home/me/build"),
+            &SandboxOptions {
+                sample_dir: Some(PathBuf::from("/home/me/a,b")),
+                ..SandboxOptions::default()
+            },
+            None,
+        );
+
+        assert!(bad.is_err());
     }
 
     #[test]
@@ -1645,6 +1693,127 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&net.stdout)
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn verify_host_runs_the_app_and_the_importer_inside_the_sandbox() {
+        use std::sync::Arc;
+
+        use crate::stages::build::BuildSandbox;
+        use crate::stages::build::manifest::AppManifest;
+        use crate::stages::verify::host::{
+            HostRequest, HostState, ImporterPlan, RebuildHost, SandboxHost,
+        };
+
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        let id = unique_id("host");
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+        let sample = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+        std::fs::write(sample.path().join("export.csv"), "a\nb\n").unwrap();
+        std::fs::write(
+            build.path().join("server.sh"),
+            "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 14\\r\\nConnection: close\\r\\n\\r\\n{\"id\":1,\"a\":2}' | nc -l -p 8080; done\n",
+        )
+        .unwrap();
+
+        let sandbox = Arc::new(
+            Sandbox::launch(
+                &id,
+                &stack("curlimages/curl:latest", &[]),
+                spec.path(),
+                build.path(),
+                &SandboxOptions {
+                    sample_dir: Some(sample.path().to_path_buf()),
+                    ..SandboxOptions::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let host = SandboxHost::new(Arc::clone(&sandbox) as Arc<dyn BuildSandbox>);
+        let manifest = AppManifest {
+            start_cmd: "sh server.sh".to_owned(),
+            port: 8080,
+            health_path: "/health".to_owned(),
+            importer_cmd: Some("echo \"imported: $(ls /sample | wc -l)\"".to_owned()),
+            count_cmd: Some("echo 2".to_owned()),
+            count_path: Some("/count".to_owned()),
+        };
+        let request = |keys: &[&str]| HostRequest {
+            method: "GET".to_owned(),
+            path: "/items?x=1".to_owned(),
+            body: None,
+            expect_status: 200,
+            expect_keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+        };
+        let run = host
+            .run_http(
+                &manifest,
+                &[vec![request(&["id", "a"]), request(&["id", "zzz"])]],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(run.state, HostState::Ran, "{run:?}");
+
+        let first = run.groups[0][0].as_ref().unwrap();
+        let second = run.groups[0][1].as_ref().unwrap();
+
+        assert_eq!(first.status, 200);
+        assert!(first.missing_keys.is_empty(), "{first:?}");
+        assert_eq!(second.missing_keys, ["zzz"]);
+        assert!(second.snippet.contains("\"id\""), "{second:?}");
+
+        // Nothing the app started survives the run
+        let left = sh(&sandbox, "ps | grep -c '[n]c -l' || true").await;
+
+        assert_eq!(left.stdout.trim(), "0", "{left:?}");
+
+        // A wrong start command is reported as down, not as a hang
+        let broken = AppManifest {
+            start_cmd: "exit 1".to_owned(),
+            ..manifest.clone()
+        };
+        let down = host.run_http(&broken, &[vec![request(&[])]]).await.unwrap();
+
+        assert_eq!(down.state, HostState::Down);
+
+        // The importer sees the sample read-only, and the count is read both ways
+        let imported = host
+            .run_importer(
+                &manifest,
+                &ImporterPlan {
+                    importer_cmd: manifest.importer_cmd.clone().unwrap(),
+                    count_cmd: manifest.count_cmd.clone(),
+                    count_path: manifest.count_path.clone(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(imported.state, HostState::Ran, "{imported:?}");
+        assert_eq!(imported.importer_exit, Some(0));
+        assert_eq!(imported.importer_out.trim(), "imported: 1");
+        assert_eq!(imported.count_out.trim(), "2");
+        assert_eq!(imported.count_http.as_ref().map(|c| c.0), Some(200));
+
+        let write = sh(&sandbox, "touch /sample/new").await;
+
+        assert_ne!(
+            write.exit_code, 0,
+            "the sample must be read-only: {write:?}"
+        );
+
+        sandbox.teardown().await.unwrap();
+
+        assert_eq!(leftovers(&id).await.trim(), "");
     }
 
     #[tokio::test]

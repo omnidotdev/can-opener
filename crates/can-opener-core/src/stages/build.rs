@@ -6,8 +6,9 @@
 //! tests once more, checks which features have a test, writes the license and community files,
 //! and checks the output for the original's names and planted canaries
 
+pub mod manifest;
 pub mod post;
-mod tools;
+pub(crate) mod tools;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use crate::agent::Agent;
 use crate::audit::leak::{self, LeakFinding};
 use crate::model::{Effort, Provider, Usage};
 use crate::run::{Run, Stage, Toggle};
-use crate::sandbox::{ExecResult, Sandbox};
+use crate::sandbox::{ExecResult, Sandbox, SandboxOptions};
 use crate::stages::filter;
 use crate::stages::spec::{SECTIONS, Spec};
 use crate::stages::stacks::{self, ResolvedStack};
@@ -34,7 +35,7 @@ const SYSTEM_PROMPT: &str = include_str!("prompts/build.md");
 const MAX_FIX_ROUNDS: usize = 2;
 
 /// Most requests the Build agent may send in one call
-const MAX_TURNS: usize = 300;
+pub(crate) const MAX_TURNS: usize = 300;
 
 /// Input plus output tokens all passes together may use when the run sets no budget
 pub const DEFAULT_MAX_BUILD_TOKENS: u64 = 20_000_000;
@@ -43,7 +44,7 @@ pub const DEFAULT_MAX_BUILD_TOKENS: u64 = 20_000_000;
 const APPROVAL_FILE: &str = "REVIEW.approved";
 
 /// Report written next to the build folder
-const REPORT_FILE: &str = "build-report.json";
+pub(crate) const REPORT_FILE: &str = "build-report.json";
 
 /// Leak check result written next to the build folder
 const LEAK_FILE: &str = "build-leak-check.json";
@@ -112,6 +113,26 @@ pub trait SandboxFactory: Send + Sync {
         spec_dir: &Path,
         build_dir: &Path,
     ) -> Result<Box<dyn BuildSandbox>>;
+
+    /// Like [`SandboxFactory::start`] with `sample_dir` mounted read-only at `/sample`, for the
+    /// importer check of Verify
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] by default, for factories that cannot mount a sample, and any
+    /// error [`SandboxFactory::start`] returns
+    async fn start_with_sample(
+        &self,
+        _run_id: &str,
+        _stack: &ResolvedStack,
+        _spec_dir: &Path,
+        _build_dir: &Path,
+        _sample_dir: &Path,
+    ) -> Result<Box<dyn BuildSandbox>> {
+        Err(Error::Config(
+            "this sandbox cannot mount a sample export".to_owned(),
+        ))
+    }
 }
 
 /// The production factory: a Docker sandbox with registry-only egress
@@ -129,6 +150,29 @@ impl SandboxFactory for DockerSandboxFactory {
     ) -> Result<Box<dyn BuildSandbox>> {
         Ok(Box::new(
             Sandbox::start(run_id, stack, spec_dir, build_dir).await?,
+        ))
+    }
+
+    async fn start_with_sample(
+        &self,
+        run_id: &str,
+        stack: &ResolvedStack,
+        spec_dir: &Path,
+        build_dir: &Path,
+        sample_dir: &Path,
+    ) -> Result<Box<dyn BuildSandbox>> {
+        Ok(Box::new(
+            Sandbox::start_with(
+                run_id,
+                stack,
+                spec_dir,
+                build_dir,
+                &SandboxOptions {
+                    sample_dir: Some(std::fs::canonicalize(sample_dir)?),
+                    ..SandboxOptions::default()
+                },
+            )
+            .await?,
         ))
     }
 }
@@ -190,6 +234,10 @@ pub struct BuildReport {
     /// Commands that searched or looked up a package registry, for the reviewer
     #[serde(default)]
     pub flagged_commands: Vec<String>,
+    /// Problems the post-checks found that do not block the stage, such as a missing
+    /// `can-opener.json`
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Record that a person reviewed the items the Filter stage left in `REVIEW.md`
@@ -329,26 +377,16 @@ async fn build_inner(
     spec_dir: &Path,
     build: &Path,
 ) -> Result<BuildOutcome> {
-    let spec = Spec::read(spec_dir)?;
-    let features = spec.features();
-    let names = leak::forbidden_names(run)?;
-    let canaries = run.state.options.canaries.clone();
     let unsafe_seen = Arc::new(AtomicUsize::new(0));
     let flagged = Arc::new(Mutex::new(Vec::new()));
-
-    let mut agent = Agent::new(
-        Stage::Build,
+    let mut agent = new_agent(
+        run,
         provider,
-        system_prompt(run, stack),
-        tools::tools(
-            spec_dir.to_path_buf(),
-            build.to_path_buf(),
-            Arc::clone(sandbox),
-            Arc::clone(&unsafe_seen),
-            Arc::clone(&flagged),
-        ),
-        Effort::High,
-        run.transcripts_dir()?,
+        sandbox,
+        stack,
+        &AgentPaths { spec_dir, build },
+        &unsafe_seen,
+        &flagged,
     )?
     .with_token_budget(
         run.state
@@ -361,17 +399,97 @@ async fn build_inner(
 
     let name = one_line(&run.state.options.new_name);
     let mut conversation = agent.conversation();
-    let mut usage = agent
+    let usage = agent
         .continue_with(
             &mut conversation,
             &format!("Build {name} from the spec. Start by reading every section."),
         )
         .await?
         .usage;
+
+    settle(
+        run,
+        sandbox.as_ref(),
+        stack,
+        &Settle {
+            agent: &agent,
+            paths: AgentPaths { spec_dir, build },
+            unsafe_seen: &unsafe_seen,
+            flagged: &flagged,
+            prior_leak_rounds: 0,
+        },
+        &mut conversation,
+        usage,
+    )
+    .await
+}
+
+/// Where the agent reads the spec and writes the app
+pub(crate) struct AgentPaths<'a> {
+    pub(crate) spec_dir: &'a Path,
+    pub(crate) build: &'a Path,
+}
+
+/// A Build agent with the stage's system prompt and tools
+///
+/// Verify starts a second one for its fix rounds, with the same prompt and tools
+pub(crate) fn new_agent<'a>(
+    run: &Run,
+    provider: &'a dyn Provider,
+    sandbox: &Arc<dyn BuildSandbox>,
+    stack: &ResolvedStack,
+    paths: &AgentPaths<'_>,
+    unsafe_seen: &Arc<AtomicUsize>,
+    flagged: &Arc<Mutex<Vec<String>>>,
+) -> Result<Agent<'a>> {
+    Agent::new(
+        Stage::Build,
+        provider,
+        system_prompt(run, stack),
+        tools::tools(
+            paths.spec_dir.to_path_buf(),
+            paths.build.to_path_buf(),
+            Arc::clone(sandbox),
+            Arc::clone(unsafe_seen),
+            Arc::clone(flagged),
+        ),
+        Effort::High,
+        run.transcripts_dir()?,
+    )
+}
+
+/// What [`settle`] needs besides the run, the sandbox, and the stack
+pub(crate) struct Settle<'a, 'b> {
+    pub(crate) agent: &'a Agent<'b>,
+    pub(crate) paths: AgentPaths<'a>,
+    pub(crate) unsafe_seen: &'a Arc<AtomicUsize>,
+    pub(crate) flagged: &'a Arc<Mutex<Vec<String>>>,
+    /// Fix rounds for names or markers used by earlier passes
+    pub(crate) prior_leak_rounds: usize,
+}
+
+/// The checks after the agent finished: names and markers (with fix rounds), one test run, the
+/// feature-to-test trace, the post-step files, the app manifest, and `build-report.json`
+///
+/// `usage` is the model usage of the whole stage so far; it is reported as given plus the fix
+/// rounds this call needed
+pub(crate) async fn settle(
+    run: &Run,
+    sandbox: &dyn BuildSandbox,
+    stack: &ResolvedStack,
+    ctx: &Settle<'_, '_>,
+    conversation: &mut crate::agent::Conversation,
+    mut usage: Usage,
+) -> Result<BuildOutcome> {
+    let AgentPaths { spec_dir, build } = ctx.paths;
+    let spec = Spec::read(spec_dir)?;
+    let features = spec.features();
+    let names = leak::forbidden_names(run)?;
+    let canaries = run.state.options.canaries.clone();
     let leak_path = run.root.join(LEAK_FILE);
     let rounds = fix_leaks(
-        &agent,
-        &mut conversation,
+        ctx.agent,
+        conversation,
         build,
         &Markers {
             names: &names,
@@ -382,7 +500,7 @@ async fn build_inner(
     )
     .await?;
 
-    let (tests, tested_unsafe) = run_tests(sandbox.as_ref(), &stack.test_cmd).await?;
+    let (tests, tested_unsafe) = run_tests(sandbox, &stack.test_cmd).await?;
     let collected = text_files(build);
 
     // The test run may have written files after the last check
@@ -412,7 +530,14 @@ async fn build_inner(
     let files = text_files(build).files;
     let scan = Sandbox::scan_build_dir(build).err().map(|e| e.to_string());
 
-    unsafe_seen.fetch_max(tested_unsafe, Ordering::SeqCst);
+    ctx.unsafe_seen.fetch_max(tested_unsafe, Ordering::SeqCst);
+
+    let warnings = manifest::warnings(
+        build,
+        spec.sections
+            .get("50-formats.md")
+            .map_or("", String::as_str),
+    );
 
     write_json_atomic(
         &run.root.join(REPORT_FILE),
@@ -421,17 +546,19 @@ async fn build_inner(
             missing_feature_tests: missing.clone(),
             features: features.len(),
             files,
-            unsafe_entries: unsafe_seen.load(Ordering::SeqCst),
+            unsafe_entries: ctx.unsafe_seen.load(Ordering::SeqCst),
             unsafe_scan: scan,
             toggles: run.state.options.toggles.clone(),
             stack_summary: stack.summary.clone(),
-            leak_rounds: rounds,
+            leak_rounds: ctx.prior_leak_rounds + rounds,
             post_files: post.files_written,
             usage,
-            flagged_commands: flagged
+            flagged_commands: ctx
+                .flagged
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            warnings,
         },
     )?;
 
@@ -439,7 +566,7 @@ async fn build_inner(
         tests_passed: tests.passed,
         missing_feature_tests: missing,
         files,
-        leak_rounds: rounds,
+        leak_rounds: ctx.prior_leak_rounds + rounds,
         usage,
     })
 }

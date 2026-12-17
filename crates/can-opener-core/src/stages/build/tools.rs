@@ -17,7 +17,7 @@ use crate::stages::study::repo_tools::schema;
 use crate::util::write_bytes_atomic;
 
 /// Most bytes `read_file` returns
-pub(super) const MAX_READ_BYTES: usize = 200 * 1024;
+pub const MAX_READ_BYTES: usize = 200 * 1024;
 
 /// Most bytes one file may hold, and one `write_file` call may carry
 pub(super) const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
@@ -26,13 +26,13 @@ pub(super) const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 500;
 
 /// How long one `run` command may take
-pub(super) const RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Root-level file stems the post-step owns
 const OWNED_STEMS: [&str; 4] = ["license", "licence", "notice", "copying"];
 
 /// The tools the Build agent gets
-pub(super) fn tools(
+pub fn tools(
     spec_dir: PathBuf,
     build_dir: PathBuf,
     sandbox: Arc<dyn BuildSandbox>,
@@ -58,7 +58,7 @@ pub(super) fn tools(
 
 /// Resolve `relative` under `root`, refusing NUL, absolute paths, `..`, and symlinks anywhere on
 /// the path. A missing tail is allowed when `must_exist` is false, so a new file can be made
-pub(super) fn confine(root: &Path, relative: &str, must_exist: bool) -> Result<PathBuf, String> {
+pub fn confine(root: &Path, relative: &str, must_exist: bool) -> Result<PathBuf, String> {
     if relative.contains('\0') {
         return Err("the path holds a NUL character".to_owned());
     }
@@ -119,7 +119,7 @@ pub(super) fn confine(root: &Path, relative: &str, must_exist: bool) -> Result<P
 ///
 /// [`confine`] already refuses symlinks, but a check and an open are two steps; this closes the
 /// gap for the file itself (the builder is also paused while host tools run)
-pub(super) fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
 
     options.read(true);
@@ -152,8 +152,8 @@ pub(super) fn is_owned(relative: &str) -> bool {
     OWNED_STEMS.contains(&stem.as_str())
 }
 
-struct ReadSpecSection {
-    dir: PathBuf,
+pub struct ReadSpecSection {
+    pub dir: PathBuf,
 }
 
 #[async_trait::async_trait]

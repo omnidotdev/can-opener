@@ -234,6 +234,13 @@ async fn builds_with_post_files_and_a_report() {
     assert_eq!(saved.features, 2);
     assert!(saved.files >= 4);
     assert_eq!(saved.toggles, [Toggle::NoTelemetry]);
+    // The fixture writes no can-opener.json, which is recorded and does not block
+    assert!(
+        saved
+            .warnings
+            .iter()
+            .any(|w| w.contains("can-opener.json is missing"))
+    );
     assert!(saved.post_files.contains(&"LICENSE".to_owned()));
     assert_ne!(saved.stack_summary, "");
 
