@@ -1194,7 +1194,9 @@ fn markup_text_is_extracted_and_interpolation_splits_nodes() {
     assert!(page.contains("Welcome back to the app"));
     assert!(page.contains("A fine logo"));
     assert!(!page.contains("<p>"));
-    assert!(text_of("data.csv", "a,b").is_none());
+    // Files with no family are compared whole, so a copied csv or stylesheet cannot hide
+    assert!(text_of("data.csv", "a,b").is_some());
+    assert!(text_of("logo.svg", "<svg></svg>").is_none());
 
     let pieces = markup_text("<p>Welcome to {x} the app</p><i>{a}</i><b>{ok ? 1 : 2; go()}</b>");
 
@@ -1486,4 +1488,266 @@ fn the_audit_needs_attestations_and_records_them() {
         sign_off(&mut fx.run, "Brian"),
         Err(Error::Blocked(_))
     ));
+}
+
+#[test]
+fn text_files_with_no_known_family_are_compared_and_a_one_word_edit_still_fails() {
+    let edited = GUIDE.replace("screen", "monitor");
+
+    for name in [
+        "copy.xyz",
+        "views/x.hbs",
+        "views/x.ejs",
+        "views/x.liquid",
+        "styles/site.css",
+        "COPYTEXT",
+    ] {
+        let mut fx = fixture();
+
+        fx.rebuild(name, format!("{edited}\n"));
+
+        let (_, failures) = failed(fx.audit());
+
+        assert!(text_failure(&failures), "{name}: {failures:?}");
+    }
+}
+
+#[test]
+fn a_copied_template_with_no_known_family_is_a_code_clone() {
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/views/page.hbs", program(1));
+    fx.rebuild("views/copy.hbs", program(1).replace("total3", "total99"));
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(has(&failures, "code clones"), "{failures:?}");
+}
+
+#[test]
+fn archives_in_the_rebuild_fail_with_a_hint() {
+    for (name, bytes) in [
+        ("dist/bundle.zip", b"PK\x03\x04\0\0\0\0".to_vec()),
+        ("dist/bundle.tar.gz", vec![0x1f, 0x8b, 8, 0]),
+        ("dist/bundle.dat", b"PK\x03\x04\0\0\0\0".to_vec()),
+    ] {
+        let mut fx = fixture();
+
+        fx.rebuild(name, bytes);
+
+        let (_, failures) = failed(fx.audit());
+
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("archives cannot be checked; ship sources instead")),
+            "{name}: {failures:?}"
+        );
+    }
+}
+
+#[test]
+fn a_copy_renamed_to_a_scaffold_name_fails() {
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/src/other.js", program(2));
+    fx.rebuild("vite.config.ts", program(2));
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(has(&failures, "code clones"), "{failures:?}");
+
+    // A short scaffold of its own still passes
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/src/other.js", program(2));
+    fx.rebuild("tsconfig.json", "{\"compilerOptions\": {\"strict\": true}}");
+    fx.audit().unwrap();
+}
+
+#[test]
+fn a_copy_split_into_small_files_fails() {
+    // Code: every piece is under 64 bytes, together they are a copy
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/src/orig.js", program(1));
+
+    for (n, line) in program(1).lines().enumerate() {
+        assert!(line.len() < 64);
+        fx.rebuild(&format!("src/split/p{n:02}.js"), format!("{line}\n"));
+    }
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(has(&failures, "split small files"), "{failures:?}");
+
+    // Text: the same through shared prose
+    let mut fx = fixture();
+
+    for (n, words) in GUIDE
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .chunks(4)
+        .enumerate()
+    {
+        fx.rebuild(&format!("notes/p{n:02}.md"), words.join(" "));
+    }
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(has(&failures, "split small files"), "{failures:?}");
+}
+
+#[test]
+fn unrelated_small_files_do_not_fail_the_split_check() {
+    let mut fx = fixture();
+
+    fx.rebuild("a/one.js", "export const one = 1;\n");
+    fx.rebuild("a/two.js", "export const two = 2;\n");
+    fx.rebuild("a/three.md", "three\n");
+
+    let outcome = fx.audit().unwrap();
+
+    assert!(outcome.report.checks.split_small.passed());
+    assert!(outcome.report.checks.split_small.files >= 3);
+}
+
+fn ico(rgba: bool) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+
+    if rgba {
+        let buffer = ImageBuffer::from_fn(48, 48, |x, y| {
+            let value = u8::try_from((x * 5 + y * 2) % 256).unwrap();
+
+            image::Rgba([value, value, 255 - value, 255])
+        });
+
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut out, ImageFormat::Ico)
+            .unwrap();
+    } else {
+        let buffer = ImageBuffer::from_fn(48, 48, |x, y| {
+            let value = u8::try_from((x * 5 + y * 2) % 256).unwrap();
+
+            Rgb([value, value, 255 - value])
+        });
+
+        image::DynamicImage::ImageRgb8(buffer)
+            .write_to(&mut out, ImageFormat::Ico)
+            .unwrap();
+    }
+
+    out.into_inner()
+}
+
+#[test]
+fn a_valid_icon_passes_whether_or_not_it_decodes() {
+    // Decodable: goes through the image check
+    let mut fx = fixture();
+
+    fx.rebuild("public/favicon.ico", ico(true));
+
+    let outcome = fx.audit().unwrap();
+    let cov = &outcome.report.coverage.rebuild;
+
+    assert_eq!(cov.unreadable_image.count, 0, "{:?}", cov.unreadable_image);
+    assert_eq!(cov.known_binary.count, 0);
+    assert!(outcome.report.checks.assets.rebuild_images >= 2);
+
+    // A valid icon the decoder cannot read is a known binary with the icon header
+    let bytes = ico(false);
+
+    assert_eq!(bytes[..4], [0, 0, 1, 0]);
+
+    let mut fx = fixture();
+
+    fx.rebuild("public/favicon.ico", &bytes);
+
+    let outcome = fx.audit().unwrap();
+    let cov = &outcome.report.coverage.rebuild;
+
+    assert_eq!(cov.known_binary.examples, ["public/favicon.ico"]);
+    assert_eq!(cov.unreadable_image.count, 0);
+
+    // A copy of an original icon still fails by hash
+    put(fx.root(), "study/source/assets/favicon.ico", &bytes);
+
+    assert!(has(&failed(fx.audit()).1, "identical files"));
+
+    // A file named like an icon without the header fails
+    let mut fx = fixture();
+
+    fx.rebuild("public/bad.ico", b"not an icon at all, just text");
+
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.contains("could not be decoded"))
+    );
+}
+
+#[test]
+fn a_root_git_that_is_not_a_plain_git_folder_fails() {
+    // A `.git` file (a pointer elsewhere)
+    let mut fx = fixture();
+
+    fx.rebuild(".git", "gitdir: ../elsewhere\n");
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(
+        failures.iter().any(|f| f.contains("root `.git`")),
+        "{failures:?}"
+    );
+
+    // A folder with no HEAD
+    let mut fx = fixture();
+
+    fx.rebuild(".git/config", "[core]\n");
+
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.contains("root `.git`"))
+    );
+
+    // A payload outside objects
+    let mut fx = fixture();
+
+    fx.rebuild(".git/HEAD", "ref: refs/heads/main\n");
+    fx.rebuild(".git/payload.bin", vec![7_u8; 2 * 1024 * 1024]);
+
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.contains("root `.git`"))
+    );
+
+    // Objects may be large
+    let mut fx = fixture();
+
+    fx.rebuild(".git/HEAD", "ref: refs/heads/main\n");
+    fx.rebuild(".git/objects/pack/p.pack", vec![7_u8; 2 * 1024 * 1024]);
+    fx.audit().unwrap();
+}
+
+#[test]
+fn sign_off_without_attestations_says_to_record_them_first() {
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    fx.run.state.attestations.clear();
+
+    match sign_off(&mut fx.run, "Pat") {
+        Err(Error::Blocked(reason)) => {
+            assert!(
+                reason.starts_with("record the attestations first: "),
+                "{reason}"
+            );
+        }
+        other => panic!("expected a blocked sign-off, got {other:?}"),
+    }
 }

@@ -101,50 +101,80 @@ pub fn is_text_name(path: &str) -> bool {
     }
 }
 
-/// Extensions of known binary types and the header each must start with (at offset 0 unless the
-/// pair says otherwise)
-const KNOWN_BINARY: [(&str, usize, &[u8]); 12] = [
-    ("woff", 0, b"wOFF"),
-    ("woff2", 0, b"wOF2"),
-    ("ttf", 0, &[0, 1, 0, 0]),
-    ("otf", 0, b"OTTO"),
-    ("wasm", 0, b"\0asm"),
-    ("pdf", 0, b"%PDF"),
-    ("zip", 0, b"PK"),
-    ("gz", 0, &[0x1f, 0x8b]),
-    ("tgz", 0, &[0x1f, 0x8b]),
-    ("tar", 257, b"ustar"),
-    ("ttc", 0, b"ttcf"),
-    ("eot", 34, &[0x4c, 0x50]),
+/// Extensions of known binary types and the headers one of which each must start with (at offset 0
+/// unless the entry says otherwise)
+const KNOWN_BINARY: [(&str, usize, &[&[u8]]); 8] = [
+    ("woff", 0, &[b"wOFF"]),
+    ("woff2", 0, &[b"wOF2"]),
+    ("ttf", 0, &[&[0, 1, 0, 0], b"true"]),
+    ("otf", 0, &[b"OTTO"]),
+    ("wasm", 0, &[b"\0asm"]),
+    ("pdf", 0, &[b"%PDF-"]),
+    ("ttc", 0, &[b"ttcf"]),
+    ("eot", 34, &[&[0x4c, 0x50]]),
 ];
 
-/// Whether the file is named like a known binary type and starts with that type's header
-fn known_binary_header(entry: &Entry) -> bool {
-    let ext = entry
-        .rel
-        .rsplit('/')
+/// Extensions of archives and packed bundles, which the audit cannot look inside
+const ARCHIVE_EXTENSIONS: [&str; 24] = [
+    "zip", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst", "lz", "lzma", "7z", "rar",
+    "jar", "war", "apk", "cab", "deb", "rpm", "dmg", "iso", "z", "br",
+];
+
+/// Magic headers of archives (at offset 0), whatever the file is named
+const ARCHIVE_MAGIC: [&[u8]; 8] = [
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    &[0x1f, 0x8b],
+    &[0xfd, b'7', b'z', b'X', b'Z', 0],
+    &[0x28, 0xb5, 0x2f, 0xfd],
+    &[b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c],
+    b"Rar!\x1a\x07",
+    b"\x1f\x9d",
+];
+
+fn lower_extension(rel: &str) -> String {
+    rel.rsplit('/')
         .next()
         .and_then(|name| name.rsplit_once('.'))
         .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
-    let Some((_, at, magic)) = KNOWN_BINARY.iter().find(|(name, _, _)| *name == ext) else {
-        return false;
-    };
-    let Ok(mut file) = open_nofollow(&entry.path) else {
-        return false;
-    };
+        .unwrap_or_default()
+}
+
+fn head_bytes(entry: &Entry, len: usize) -> Option<Vec<u8>> {
+    let mut file = open_nofollow(&entry.path).ok()?;
     let mut head = Vec::new();
 
-    if file
-        .by_ref()
-        .take((*at + magic.len()) as u64)
-        .read_to_end(&mut head)
-        .is_err()
-    {
-        return false;
+    file.by_ref().take(len as u64).read_to_end(&mut head).ok()?;
+
+    Some(head)
+}
+
+/// Whether the file is named like an archive, or starts with an archive's magic bytes
+fn archive_like(entry: &Entry) -> bool {
+    if ARCHIVE_EXTENSIONS.contains(&lower_extension(&entry.rel).as_str()) {
+        return true;
     }
 
-    head.get(*at..*at + magic.len()) == Some(*magic)
+    head_bytes(entry, 262).is_some_and(|head| {
+        ARCHIVE_MAGIC.iter().any(|magic| head.starts_with(magic))
+            || (head.starts_with(b"BZh") && head.get(3).is_some_and(u8::is_ascii_digit))
+            || head.get(257..262) == Some(b"ustar".as_slice())
+    })
+}
+
+/// Whether the file is named like a known binary type and starts with one of that type's headers
+fn known_binary_header(entry: &Entry) -> bool {
+    let ext = lower_extension(&entry.rel);
+    let Some((_, at, magics)) = KNOWN_BINARY.iter().find(|(name, _, _)| *name == ext) else {
+        return false;
+    };
+    let longest = magics.iter().map(|magic| magic.len()).max().unwrap_or(0);
+
+    head_bytes(entry, *at + longest).is_some_and(|head| {
+        magics
+            .iter()
+            .any(|magic| head.get(*at..*at + magic.len()) == Some(*magic))
+    })
 }
 
 /// Which side of the comparison a tree is
@@ -207,7 +237,7 @@ pub struct SideCoverage {
     /// Original side: dependency and generated folders left out. Rebuild side: installed
     /// dependency folders found (which fail the audit)
     pub excluded_dirs: SkipClass,
-    /// Rebuild side: known binary files (fonts, wasm, pdf, archives) whose header matches their
+    /// Rebuild side: known binary files (fonts, wasm, pdf) whose header matches their
     /// type; they are not read as text and are listed, and the exact-match check covers them
     #[serde(default)]
     pub known_binary: SkipClass,
@@ -218,6 +248,12 @@ pub struct SideCoverage {
     /// Rebuild side: nested `.git` folders, which fail the audit
     #[serde(default)]
     pub nested_git: SkipClass,
+    /// Rebuild side: archives (by name or by header), which cannot be checked and fail the audit
+    #[serde(default)]
+    pub archive: SkipClass,
+    /// Rebuild side: a root `.git` that is not a plain git folder, which fails the audit
+    #[serde(default)]
+    pub root_git: SkipClass,
 }
 
 impl SideCoverage {
@@ -254,6 +290,16 @@ impl SideCoverage {
             "that cannot be checked (not text, not a decodable image, not a known binary type)",
             &self.uncheckable,
             "",
+        );
+        line(
+            "that are archives",
+            &self.archive,
+            " (archives cannot be checked; ship sources instead)",
+        );
+        line(
+            "root `.git` folders that are not a plain git folder",
+            &self.root_git,
+            " (remove it before auditing)",
         );
         line(
             "nested `.git` folders (remove them before auditing)",
@@ -510,16 +556,14 @@ pub fn read_bytes(entry: &Entry, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-/// Hex SHA-256 of a file, read in chunks without following a symlink; a placeholder naming the
-/// size when the file cannot be read
+/// Hex SHA-256 of a file, read in chunks without following a symlink; `None` when the file
+/// cannot be read, so no placeholder can collide with another file's hash
 #[must_use]
-pub fn hash_entry(entry: &Entry) -> String {
+pub fn hash_entry(entry: &Entry) -> Option<String> {
     use sha2::Digest as _;
     use std::fmt::Write as _;
 
-    let Ok(mut file) = open_nofollow(&entry.path) else {
-        return format!("unreadable-{}", entry.size);
-    };
+    let mut file = open_nofollow(&entry.path).ok()?;
     let mut hasher = sha2::Sha256::new();
     let mut chunk = vec![0_u8; 64 * 1024];
 
@@ -527,17 +571,66 @@ pub fn hash_entry(entry: &Entry) -> String {
         match file.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => hasher.update(&chunk[..read]),
-            Err(_) => return format!("unreadable-{}", entry.size),
+            Err(_) => return None,
         }
     }
 
-    hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            }),
+    )
+}
+
+/// Why the rebuild's root `.git` cannot be left out of the audit, if it cannot
+///
+/// A normal git folder holds a `HEAD` file and no file over 1 MB outside `objects/`. A `.git`
+/// that is a file, a link, or a place to stash a payload fails
+#[must_use]
+pub fn root_git_problem(root: &Path) -> Option<String> {
+    const MAX_OUTSIDE_OBJECTS: u64 = 1024 * 1024;
+
+    let git = root.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&git) else {
+        return None;
+    };
+
+    if !meta.is_dir() {
+        return Some("it is not a folder".to_owned());
+    }
+
+    if !std::fs::symlink_metadata(git.join("HEAD")).is_ok_and(|head| head.is_file()) {
+        return Some("it has no HEAD file".to_owned());
+    }
+
+    let mut pending = vec![git.clone()];
+
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Some("it cannot be read".to_owned());
+        };
+
+        for entry in entries.filter_map(std::result::Result::ok) {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return Some("it cannot be read".to_owned());
+            };
+
+            if meta.is_dir() {
+                if !(dir == git && entry.file_name() == "objects") {
+                    pending.push(path);
+                }
+            } else if meta.is_file() && meta.len() > MAX_OUTSIDE_OBJECTS {
+                return Some("it holds a file over 1 MB outside objects".to_owned());
+            }
+        }
+    }
+
+    None
 }
 
 /// Whether source text is minified or generated, so a comparison would only see tooling output
@@ -603,6 +696,10 @@ pub fn read_tree(root: &Path, side: Side) -> Result<Tree> {
         cov.nested_git.add(dir);
     }
 
+    if !original && root_git_problem(root).is_some() {
+        cov.root_git.add(".git");
+    }
+
     for entry in &walked.files {
         if original && excluded_file(entry.rel.rsplit('/').next().unwrap_or(&entry.rel)) {
             cov.machine_written.add(&entry.rel);
@@ -613,6 +710,13 @@ pub fn read_tree(root: &Path, side: Side) -> Result<Tree> {
         // Raster images go through the image check, not the text check
         if super::assets::is_image(&entry.rel) && !entry.rel.to_ascii_lowercase().ends_with(".svg")
         {
+            continue;
+        }
+
+        // An archive cannot be looked inside, so one in the rebuild fails whatever it is named
+        if !original && archive_like(entry) {
+            cov.archive.add(&entry.rel);
+
             continue;
         }
 
@@ -726,6 +830,7 @@ mod tests {
             std::fs::write(dir.path().join(folder).join("f.js"), "x").unwrap();
         }
 
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(dir.path().join("a.min.js"), "y").unwrap();
         std::fs::write(dir.path().join("yarn.lock"), "z").unwrap();
         std::fs::write(dir.path().join("PROVENANCE.md"), "x").unwrap();
@@ -809,6 +914,128 @@ mod tests {
         assert!(!failures.contains("latin"), "{failures}");
         assert!(!failures.contains("font"), "{failures}");
         assert!(failures.contains("cannot be checked"), "{failures}");
+    }
+
+    #[test]
+    fn archives_fail_by_name_or_by_header_and_are_not_known_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tar = vec![0_u8; 300];
+
+        tar[257..262].copy_from_slice(b"ustar");
+        std::fs::write(dir.path().join("a.zip"), b"PK\x03\x04\0\0\0\0").unwrap();
+        std::fs::write(dir.path().join("b.tar.gz"), [0x1f_u8, 0x8b, 8, 0, 0]).unwrap();
+        std::fs::write(dir.path().join("c.tgz"), [0x1f_u8, 0x8b, 8, 0, 0]).unwrap();
+        std::fs::write(dir.path().join("d.tar"), &tar).unwrap();
+        std::fs::write(dir.path().join("renamed.dat"), b"PK\x03\x04\0\0\0\0").unwrap();
+        std::fs::write(dir.path().join("e.7z"), [1_u8, 2, 3]).unwrap();
+
+        let tree = read_tree(dir.path(), Side::Rebuild).unwrap();
+        let cov = &tree.coverage;
+
+        assert_eq!(cov.archive.count, 6, "{:?}", cov.archive);
+        assert_eq!(cov.known_binary.count, 0);
+        assert_eq!(cov.uncheckable.count, 0);
+
+        let failures = cov.rebuild_failures().join("\n");
+
+        assert!(
+            failures.contains("archives cannot be checked; ship sources instead"),
+            "{failures}"
+        );
+
+        // The original's side does not record archives
+        let original = read_tree(dir.path(), Side::Original).unwrap();
+
+        assert_eq!(original.coverage.archive.count, 0);
+    }
+
+    #[test]
+    fn known_binary_headers_are_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let write =
+            |name: &str, bytes: &[u8]| std::fs::write(dir.path().join(name), bytes).unwrap();
+
+        write("ok.woff", b"wOFF\0\0");
+        write("ok.woff2", b"wOF2\0\0");
+        write("ok.ttf", &[0, 1, 0, 0, 9]);
+        write("ok2.ttf", b"true\0");
+        write("ok.otf", b"OTTO\0");
+        write("ok.wasm", b"\0asm\x01\0\0\0");
+        write("ok.pdf", b"%PDF-1.7\0");
+        write("bad1.woff", b"wOF2\0\0");
+        write("bad2.woff2", b"wOFF\0\0");
+        write("bad.ttf", b"\0\x01\0\x01");
+        write("bad.otf", b"OTT\0\0");
+        write("bad.wasm", b"\0asn");
+        write("bad.pdf", b"%PDF\0\0\0");
+
+        let tree = read_tree(dir.path(), Side::Rebuild).unwrap();
+        let cov = &tree.coverage;
+        let mut known = cov.known_binary.examples.clone();
+
+        known.sort();
+
+        assert_eq!(
+            known,
+            [
+                "ok.otf", "ok.pdf", "ok.ttf", "ok.wasm", "ok.woff", "ok.woff2", "ok2.ttf"
+            ]
+        );
+        assert_eq!(
+            cov.uncheckable.examples,
+            [
+                "bad.otf",
+                "bad.pdf",
+                "bad.ttf",
+                "bad.wasm",
+                "bad1.woff",
+                "bad2.woff2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hash_of_an_unreadable_file_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = super::Entry {
+            rel: "gone".to_owned(),
+            path: dir.path().join("gone"),
+            size: 9,
+        };
+
+        assert!(super::hash_entry(&entry).is_none());
+    }
+
+    #[test]
+    fn the_root_git_must_be_a_plain_git_folder() {
+        use super::root_git_problem;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        assert!(root_git_problem(root).is_none());
+
+        // A file, not a folder
+        std::fs::write(root.join(".git"), "gitdir: ../elsewhere").unwrap();
+        assert!(root_git_problem(root).is_some());
+        std::fs::remove_file(root.join(".git")).unwrap();
+
+        // No HEAD
+        std::fs::create_dir_all(root.join(".git/objects/pack")).unwrap();
+        assert!(root_git_problem(root).is_some());
+
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(root_git_problem(root).is_none());
+
+        // A large pack under objects is normal, a large file elsewhere is not
+        std::fs::write(
+            root.join(".git/objects/pack/p.pack"),
+            vec![1_u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+        assert!(root_git_problem(root).is_none());
+        std::fs::write(root.join(".git/payload.bin"), vec![1_u8; 2 * 1024 * 1024]).unwrap();
+        assert!(root_git_problem(root).is_some());
     }
 
     #[test]

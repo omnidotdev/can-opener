@@ -57,6 +57,9 @@ pub const SVG_NOTE: &str = "SVG files are compared as path data text, not raster
 /// Raster extensions that are hashed
 const RASTER: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "ico"];
 
+/// Header of an icon file
+const ICO_MAGIC: [u8; 4] = [0, 0, 1, 0];
+
 /// Whether `path` names an image the check reads
 #[must_use]
 pub fn is_image(path: &str) -> bool {
@@ -339,6 +342,14 @@ pub fn scan_entries(entries: &[Entry], budget: &mut Budget, coverage: &mut SideC
 
         match scan.add(&entry.rel, &bytes) {
             Added::Taken => {}
+            // A valid icon the decoder cannot read (a PNG frame without alpha, an unusual bitmap
+            // depth) is listed as a known binary, which the exact-match check still covers
+            Added::Undecodable
+                if entry.rel.to_ascii_lowercase().ends_with(".ico")
+                    && bytes.starts_with(&ICO_MAGIC) =>
+            {
+                coverage.known_binary.add(&entry.rel);
+            }
             Added::Undecodable => coverage.unreadable_image.add(&entry.rel),
             Added::SmallOrFlat => coverage.small_or_flat_image.add(&entry.rel),
         }

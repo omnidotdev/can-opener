@@ -117,7 +117,12 @@ pub fn verify_signed(run: &Run) -> Result<()> {
 /// or holds control characters, or the report or the build no longer match what the audit
 /// recorded, and an I/O error when the files cannot be written
 pub fn sign_off(run: &mut Run, name: &str) -> Result<Report> {
-    run.require_attested()?;
+    run.require_attested().map_err(|err| match err {
+        Error::Blocked(reason) => {
+            Error::Blocked(format!("record the attestations first: {reason}"))
+        }
+        other => other,
+    })?;
 
     let name = name.trim();
 

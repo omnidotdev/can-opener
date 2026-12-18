@@ -122,6 +122,38 @@ pub fn extension(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Extensions that never take the generic token family: documents, markup, and data files have
+/// their own text extraction, and `lock`, `map`, `csv`, `tsv`, `po`, and `svg` are not code
+const NOT_GENERIC: [&str; 6] = ["lock", "map", "csv", "tsv", "svg", "po"];
+
+/// The family a file is tokenized by for clone detection
+///
+/// A file's own family, or the generic word family for any other file that is not a document,
+/// markup, or data file (a stylesheet, a template, an unknown extension, a stack scaffold such
+/// as `tsconfig.json` or `Dockerfile`)
+#[must_use]
+pub fn token_family(path: &str) -> Option<super::lex::Family> {
+    if let Some(family) = family_of(path) {
+        return Some(family);
+    }
+
+    if is_scaffold_name(path) {
+        return Some(super::lex::Family::Words);
+    }
+
+    let ext = extension(path);
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let document = DOCUMENTS.contains(&ext.as_str())
+        || (ext.is_empty() && BARE_DOCUMENTS.contains(&name.as_str()));
+
+    (!document
+        && !DATA.contains(&ext.as_str())
+        && !NOT_GENERIC.contains(&ext.as_str())
+        && ext != "html"
+        && ext != "htm")
+        .then_some(super::lex::Family::Words)
+}
+
 /// The user-facing text of a file: documents whole, markup as visible text and attributes, data
 /// files as their string values, other code as its string literals; `None` for everything else
 #[must_use]
@@ -146,7 +178,11 @@ pub fn text_of<'a>(path: &str, text: &'a str) -> Option<Cow<'a, str>> {
             parts.extend(data_strings(&ext, text));
         }
     } else {
-        let family = family_of(path)?;
+        let Some(family) = family_of(path) else {
+            // A text file with no known family (a stylesheet, a template, an unknown extension)
+            // counts whole, as prose; SVG is compared by the image check
+            return (ext != "svg" && !text.trim().is_empty()).then_some(Cow::Borrowed(text));
+        };
 
         // Import paths are not user-facing text, and every project on a stack shares many
         parts.extend(string_literals(

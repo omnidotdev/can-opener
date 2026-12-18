@@ -187,6 +187,33 @@ pub struct IdenticalReport {
     pub original_files: usize,
     /// Rebuild files that are exactly an original file, by rebuild path
     pub matches: Vec<String>,
+    /// Original files that could not be read, so were not compared (a skip on the original's side)
+    #[serde(default)]
+    pub skipped_original: Vec<String>,
+    /// Rebuild files that could not be read; each also fails the audit as uncheckable
+    #[serde(default)]
+    pub unreadable_rebuild: Vec<String>,
+}
+
+/// Small rebuild files that together match the original
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SplitSmallReport {
+    /// Rebuild files under the identical-check size limit that were joined per family
+    pub files: usize,
+    /// Runs of shared text found in the joined files
+    pub text_runs: usize,
+    /// Joined files that are code clones of an original file
+    pub clone_pairs: usize,
+    /// The first few files of each joined set that matched
+    pub examples: Vec<String>,
+}
+
+impl SplitSmallReport {
+    /// Whether the joined small files match the original
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        self.text_runs == 0 && self.clone_pairs == 0
+    }
 }
 
 /// Every check result
@@ -205,6 +232,9 @@ pub struct Checks {
     pub identical: IdenticalReport,
     /// Dependency on the original's package
     pub dependencies: DependencyReport,
+    /// Rebuild files too small to compare alone, joined and compared
+    #[serde(default)]
+    pub split_small: SplitSmallReport,
 }
 
 impl Checks {
@@ -239,6 +269,16 @@ impl Checks {
             out.push(format!(
                 "identical files: {} rebuild file(s) are byte for byte an original file",
                 self.identical.matches.len()
+            ));
+        }
+
+        if !self.split_small.passed() {
+            out.push(format!(
+                "split small files: {} text run(s) and {} code clone pair(s) across files under {} bytes, for example {}",
+                self.split_small.text_runs,
+                self.split_small.clone_pairs,
+                super::identical::MIN_BYTES,
+                self.split_small.examples.join(", ")
             ));
         }
 
@@ -678,6 +718,20 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
 
     for path in &identical.matches {
         let _ = writeln!(out, "  - `{}` is [original file]", r(path));
+    }
+
+    let split = &report.checks.split_small;
+
+    let _ = writeln!(
+        out,
+        "- Split small files: {}. {} file(s) under {} bytes joined per kind and compared",
+        verdict_of(split.passed()),
+        split.files,
+        super::identical::MIN_BYTES
+    );
+
+    for path in &split.examples {
+        let _ = writeln!(out, "  - `{}`", r(path));
     }
 
     let deps = &report.checks.dependencies;

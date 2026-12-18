@@ -15,12 +15,13 @@ use crate::audit::deps;
 use crate::audit::files::{self, Coverage, Entry, PROVENANCE_FILE, Side, read_bytes, read_tree};
 use crate::audit::identical;
 use crate::audit::leak::{self, ForbiddenNames, redact_names};
+use crate::audit::lex::Family;
 use crate::audit::report::{
     AlternativeInfo, AttestationInfo, BuildSummary, Checks, FileHash, FilterSummary,
     IdenticalReport, NamesReport, ParitySummary, REPORT_JSON, REPORT_MD, REPORT_VERSION, Report,
-    StageModels, Status, TargetInfo, TextReport, TurnHash, render, tree_sha256,
+    SplitSmallReport, StageModels, Status, TargetInfo, TextReport, TurnHash, render, tree_sha256,
 };
-use crate::audit::text::{Exempt, rebuild_exemption, text_of};
+use crate::audit::text::{Exempt, rebuild_exemption, text_of, token_family};
 use crate::audit::winnow;
 use crate::model::Usage;
 use crate::run::{Run, Stage};
@@ -160,6 +161,7 @@ fn copy_provenance(build: &Path, markdown: &Path) -> Result<()> {
 /// The rebuild is read whole: nothing is left out of it but the root `.git`, and a file that cannot be
 /// read is recorded in the coverage, which fails the audit. The original's side may skip files
 /// (recorded)
+#[allow(clippy::too_many_lines)]
 fn run_checks(
     run: &Run,
     build: &Path,
@@ -247,6 +249,17 @@ fn run_checks(
 
     let identical = identical_check(run, &rebuild_images.files, expected.as_ref())?;
 
+    for path in &identical.unreadable_rebuild {
+        rebuild_coverage.uncheckable.add(path);
+    }
+
+    let split_small = split_small_check(
+        &original.files,
+        &rebuild.files,
+        &original_texts,
+        expected.as_ref(),
+    );
+
     let mut found = leak::check_texts(&rebuild.files, names, canaries);
 
     found.sort_by(|a, b| a.file.cmp(&b.file));
@@ -271,12 +284,123 @@ fn run_checks(
             names: names_report,
             identical,
             dependencies,
+            split_small,
         },
         Coverage {
             original: original.coverage,
             rebuild: rebuild_coverage,
         },
     ))
+}
+
+/// Most files named in the split-small report
+const MAX_SPLIT_EXAMPLES: usize = 10;
+
+/// The rebuild files under the identical check's size limit, joined per family (sorted by path),
+/// against the original
+///
+/// A copy cut into pieces under the limit passes every per-file check, so each family's small
+/// files are compared as one text for shared runs and as one source for clones
+fn split_small_check(
+    original: &[(String, String)],
+    rebuild: &[(String, String)],
+    original_texts: &[String],
+    expected: Option<&post::Expected>,
+) -> SplitSmallReport {
+    // One slot per lexing family, and a last one for files with no family (documents and data)
+    let slot_of = |path: &str| match token_family(path) {
+        Some(Family::CLike) => 0,
+        Some(Family::Python) => 1,
+        Some(Family::Shell) => 2,
+        Some(Family::Ruby) => 3,
+        Some(Family::Words) => 4,
+        None => 5,
+    };
+    let mut groups: Vec<Vec<(&str, std::borrow::Cow<'_, str>)>> = vec![Vec::new(); 6];
+
+    let mut small: Vec<&(String, String)> = rebuild
+        .iter()
+        .filter(|(_, text)| (text.len() as u64) < identical::MIN_BYTES)
+        .collect();
+
+    small.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let files = small.len();
+
+    for (path, text) in small {
+        let slot = slot_of(path);
+
+        if matches!(rebuild_exemption(path, text, expected), Exempt::Whole) {
+            continue;
+        }
+
+        groups[slot].push((path.as_str(), std::borrow::Cow::Borrowed(text.as_str())));
+    }
+
+    let mut report = SplitSmallReport {
+        files,
+        ..SplitSmallReport::default()
+    };
+    let mut detector: Option<winnow::Detector> = None;
+
+    for (slot, group) in groups.iter().enumerate() {
+        if group.len() < 2 {
+            continue;
+        }
+
+        let names: Vec<&str> = group.iter().map(|(path, _)| *path).collect();
+        let pseudo = [
+            "split.js",
+            "split.py",
+            "split.sh",
+            "split.rb",
+            "split.txt",
+            "split.md",
+        ][slot];
+        let joined = group
+            .iter()
+            .map(|(_, text)| text.as_ref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prose = group
+            .iter()
+            .filter_map(|(path, text)| text_of(path, text).map(std::borrow::Cow::into_owned))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let runs = leak::shared_text(&[(pseudo.to_owned(), prose)], original_texts).len();
+        let pairs = if slot < 5 {
+            let index = detector.get_or_insert_with(|| {
+                let mut index = winnow::Detector::new();
+
+                for (path, text) in original {
+                    index.add_original(path, text);
+                }
+
+                index
+            });
+
+            index
+                .compare(pseudo, &joined)
+                .iter()
+                .filter(|pair| pair.fails())
+                .count()
+        } else {
+            0
+        };
+
+        report.text_runs += runs;
+        report.clone_pairs += pairs;
+
+        if runs + pairs > 0 {
+            for name in names {
+                if report.examples.len() < MAX_SPLIT_EXAMPLES {
+                    report.examples.push(name.to_owned());
+                }
+            }
+        }
+    }
+
+    report
 }
 
 /// Every file of the original's material, whatever its type, against every rebuild file
@@ -471,9 +595,11 @@ pub(crate) fn build_tree(build: &Path) -> Result<String> {
     let mut hashes = Vec::new();
 
     for entry in &walked.files {
+        // The build tree is hashed over what is on disk; an unreadable file gets a fixed marker
+        // here, and fails the audit through the identical check
         hashes.push(FileHash {
             path: entry.rel.clone(),
-            sha256: files::hash_entry(entry),
+            sha256: files::hash_entry(entry).unwrap_or_else(|| "unreadable".to_owned()),
         });
     }
 

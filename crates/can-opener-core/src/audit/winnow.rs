@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::files::SkipClass;
-use super::lex::{Family, Kind, family_of, lex, normal};
+use super::lex::{Family, Kind, lex, normal};
 
 /// Tokens per hashed window
 pub const K: usize = 15;
@@ -301,7 +301,7 @@ fn is_weak(kind: Kind, text: &str) -> bool {
 
 /// The tokens of a file and which of them are weak, imports left out
 fn normalize(path: &str, text: &str, interner: &mut Interner) -> Option<(Vec<u32>, Vec<bool>)> {
-    let family = family_of(path)?;
+    let family = super::text::token_family(path)?;
     let rust = path.to_ascii_lowercase().ends_with(".rs");
     let text = strip_declarations(text, family);
     let lexemes = lex(&text, family, rust && family == Family::CLike);
@@ -707,7 +707,7 @@ pub fn detect_with<P: AsRef<str>, T: AsRef<str>, S: std::hash::BuildHasher>(
     for (path, text) in rebuild {
         let (path, text) = (path.as_ref(), text.as_ref());
 
-        if family_of(path).is_none() {
+        if super::text::token_family(path).is_none() {
             continue;
         }
 
@@ -718,19 +718,11 @@ pub fn detect_with<P: AsRef<str>, T: AsRef<str>, S: std::hash::BuildHasher>(
             && !text_failed.contains(path);
 
         if candidate {
-            // An exempt file still fails when it shares a long run with the original file of the
-            // same name
-            let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            // An exempt file still fails when it shares a long run with any original file, so a
+            // copy renamed to a scaffold name does not pass
             let copied: Vec<ClonePair> = pairs
                 .into_iter()
-                .filter(|pair| {
-                    pair.longest_run >= FAIL_RUN
-                        && pair
-                            .original_file
-                            .rsplit('/')
-                            .next()
-                            .is_some_and(|other| other.to_ascii_lowercase() == name)
-                })
+                .filter(|pair| pair.longest_run >= FAIL_RUN)
                 .collect();
 
             if copied.is_empty() {
