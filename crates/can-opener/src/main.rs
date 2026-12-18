@@ -1,100 +1,48 @@
+//! Can-Opener command line
+
+mod cli;
+mod commands;
+mod error;
+mod prereq;
+mod ui;
+
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
-#[derive(Parser)]
-#[command(name = "can-opener")]
-#[command(about = "Pop the lid on closed source")]
-#[command(version)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Initialize a .can-opener.toml config for the current project
-    Init,
-    /// Scan and produce a readiness report with score
-    Check {
-        /// Show detailed findings
-        #[arg(short, long)]
-        verbose: bool,
-    },
-    /// Run the full open-sourcing pipeline
-    Open {
-        /// Preview all changes as a diff without applying
-        #[arg(long)]
-        dry_run: bool,
-        /// Path to config file
-        #[arg(short, long, default_value = ".can-opener.toml")]
-        config: String,
-        /// Write output to a separate directory instead of modifying in-place
-        #[arg(short, long)]
-        output: Option<String>,
-    },
-    /// Inject or replace license file and source headers
-    License {
-        /// SPDX license identifier
-        #[arg(short, long)]
-        spdx: Option<String>,
-        /// Preview changes without applying
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Detect and strip secrets, redact configs
-    Sanitize {
-        /// Preview changes without applying
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Generate community health files
-    Community {
-        /// Preview changes without applying
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Rewrite git history to strip secrets and remap authors
-    History {
-        /// Preview changes without applying
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Scaffold a README from project metadata
-    Readme {
-        /// Preview changes without applying
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Add CI/CD workflow scaffolding
-    Ci {
-        /// Preview changes without applying
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Strip or stub files marked with proprietary markers
-    Redact {
-        /// Preview changes without applying
-        #[arg(long)]
-        dry_run: bool,
-    },
-}
+use crate::cli::Cli;
+use crate::error::CliError;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    match cli.command {
-        Commands::Init => println!("TODO: interactive config generation"),
-        Commands::Check { .. } => println!("TODO: readiness scan"),
-        Commands::Open { .. } => println!("TODO: full pipeline"),
-        Commands::License { .. } => println!("TODO: license injection"),
-        Commands::Sanitize { .. } => println!("TODO: secret sanitization"),
-        Commands::Community { .. } => println!("TODO: community file generation"),
-        Commands::History { .. } => println!("TODO: history rewriting"),
-        Commands::Readme { .. } => println!("TODO: README scaffolding"),
-        Commands::Ci { .. } => println!("TODO: CI/CD scaffolding"),
-        Commands::Redact { .. } => println!("TODO: code redaction"),
-    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+    };
 
-    ExitCode::SUCCESS
+    match runtime.block_on(commands::dispatch(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report(&error);
+            error.code()
+        }
+    }
+}
+
+fn report(error: &CliError) {
+    match error {
+        CliError::Failed(message) => eprintln!("error: {message}"),
+        CliError::Paused(message) | CliError::AuditFailed(message) => eprintln!("{message}"),
+        CliError::Interrupted(Some(run)) => {
+            eprintln!("\nStopped. Resume with `can-opener resume {run}`.");
+        }
+        CliError::Interrupted(None) => eprintln!("\nStopped."),
+    }
 }

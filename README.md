@@ -29,11 +29,56 @@ cargo build --release
 # Binary will be at target/release/can-opener
 ```
 
-## Quick Start
+## Usage
+
+Can-Opener rebuilds a tool (a source repo or a logged-out web app) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed.
+
+Before the first run, read and accept the terms (`can-opener terms`, then `can-opener terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`).
 
 ```sh
-can-opener --help
+can-opener terms --accept
+export ANTHROPIC_API_KEY=...        # or: ant auth login
+
+can-opener rebuild https://github.com/acme/widget --name gizmo
+can-opener rebuild https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
 ```
+
+| Command | What it does |
+| --- | --- |
+| `rebuild <TARGET> --name <NAME>` | Run every stage. `--license` (default Apache-2.0), `--stack mirror\|typescript\|rust\|python\|go\|"<description>"`, `--toggle no-telemetry,offline,self-host`, `--sample-export <FILE>`, `--stop-after <STAGE>`, `--sign-off <NAME>` |
+| `resume [RUN_ID]` | Continue the latest (or given) run from its next stage |
+| `status [RUN_ID]` | Stages done, stack, parity, audit result, sign-off, and token use |
+| `scout <TARGET>` | License and open alternatives only |
+| `spec <TARGET> --name <NAME>` | Write the clean spec only (stops after filter) |
+| `review [RUN_ID]` | Show the items Filter left for review and approve them |
+| `audit [RUN_ID]` | Re-run the audit for a run |
+| `sign-off [RUN_ID] [--name <NAME>]` | Sign the provenance report |
+| `terms [--accept]` | Show the terms, or accept them |
+
+The name is required and must differ from the original's names. Run files go under the current directory; use `--out <DIR>` to put `.can-opener/` elsewhere.
+
+Model flags: `--provider anthropic|synapse|openai-compatible`, `--base-url <URL>` (required for the last two), `--model <ID>` (default `claude-opus-5-5`), `--no-fallbacks`. Credentials are read from the environment only: `ANTHROPIC_API_KEY`, `SYNAPSE_API_KEY`, or `OPENAI_API_KEY`. Cost figures in the output are rough estimates.
+
+### Gates
+
+- Terms: every command except `terms` needs accepted terms. In a terminal the first run shows them and asks; elsewhere run `can-opener terms --accept`.
+- Attestations: before Study you confirm the standard attestation by typing `yes`. Without a terminal, pass `--attest` (the text is printed first). Open source targets also need `--attest-open-source`, after Scout shows the existing project, forks, and alternatives.
+- Review: when Filter leaves items in `REVIEW.md`, a terminal run shows them and asks for your name. Without a terminal the run stops with exit code 2; run `can-opener review <run>`. `--yes-review` skips this only for targets whose license was detected as closed, never for open source, unknown-license, or web targets.
+- Sign-off: after the audit passes you type your name (or pass `--sign-off <NAME>`). Without a name the run stops with exit code 2; run `can-opener sign-off <run> --name <NAME>`.
+- `--yes` accepts the defaults for the license, toggle, and stack pickers. It never skips the terms, the attestations, the review, or the sign-off.
+
+Press Ctrl-C to stop; the run stays resumable with `can-opener resume <run>`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Error |
+| 2 | Paused for human input (review or sign-off), or a command line usage error |
+| 3 | Audit failed |
+
+A standalone audit of two arbitrary trees is not part of v1; `audit` re-runs the audit for an existing run.
 
 ## Development
 
