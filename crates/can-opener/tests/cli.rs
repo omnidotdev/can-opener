@@ -60,6 +60,7 @@ impl Env {
             )
             .env("ANTHROPIC_API_KEY", "test-key")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("SYNAPSE_API_KEY")
             .arg("--out")
             .arg(&self.out);
 
@@ -267,6 +268,7 @@ fn missing_credentials_get_login_guidance() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains("ant auth login").not())
+        .stderr(predicate::str::contains("SYNAPSE_API_KEY"))
         .stderr(predicate::str::contains("ANTHROPIC_API_KEY"))
         .stderr(predicate::str::contains("ANTHROPIC_AUTH_TOKEN"));
 }

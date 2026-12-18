@@ -37,7 +37,7 @@ Before the first run, read and accept the terms (`can-opener terms`, then `can-o
 
 ```sh
 can-opener terms --accept
-export ANTHROPIC_API_KEY=...        # or: ANTHROPIC_AUTH_TOKEN
+export SYNAPSE_API_KEY=...          # an Omni Synapse key, or: ANTHROPIC_API_KEY
 
 can-opener rebuild https://github.com/acme/widget --name gizmo
 can-opener rebuild https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
@@ -57,7 +57,7 @@ can-opener rebuild https://app.example.com --name gizmo --license MIT --stack ru
 
 The name is required and must differ from the original's names. Run files go under the current directory; use `--out <DIR>` to put `.can-opener/` elsewhere.
 
-Model flags: `--provider anthropic|synapse|openai-compatible`, `--base-url <URL>` (required for the last two; no username, password, or query string), `--model <ID>` (default `claude-opus-5-5`), `--no-fallbacks`. Credentials are read from the environment only: `ANTHROPIC_API_KEY`, `SYNAPSE_API_KEY`, or `OPENAI_API_KEY`. Cost figures in the output are rough estimates.
+Model flags: `--provider synapse|anthropic|openai-compatible` (default: `synapse` when `SYNAPSE_API_KEY` is set, otherwise `anthropic`), `--base-url <URL>` (defaults to the provider's address, required for `openai-compatible`; no username, password, or query string), `--model <ID>` (default `claude-opus-5-5`), `--no-fallbacks`. Credentials are read from the environment only: `SYNAPSE_API_KEY`, `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`), or `OPENAI_API_KEY`. Cost figures in the output are rough estimates.
 
 ### Gates
 

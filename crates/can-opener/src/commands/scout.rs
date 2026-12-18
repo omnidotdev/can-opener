@@ -35,7 +35,7 @@ pub async fn run(target: &str) -> CliResult<()> {
         toggles: Vec::new(),
         sample_export: None,
         model: model::config(&crate::cli::ModelArgs {
-            provider: crate::cli::ProviderArg::Anthropic,
+            provider: None,
             base_url: None,
             model: "claude-opus-5-5".to_owned(),
             no_fallbacks: false,

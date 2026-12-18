@@ -18,6 +18,9 @@ pub enum ProviderKind {
     OpenaiCompatible,
 }
 
+/// Omni Synapse gateway, used when `--provider synapse` has no `--base-url`
+pub const SYNAPSE_BASE_URL: &str = "https://gateway.synapse.omni.dev";
+
 /// Model settings for a run; missing fields take their defaults
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

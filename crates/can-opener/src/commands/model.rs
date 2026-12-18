@@ -1,7 +1,7 @@
 //! Model settings and credentials from flags and the environment
 
 use can_opener_core::model::{
-    Credentials, ModelConfig, Provider, ProviderKind, Secret, provider_for,
+    Credentials, ModelConfig, Provider, ProviderKind, SYNAPSE_BASE_URL, Secret, provider_for,
 };
 
 use crate::cli::ModelArgs;
@@ -9,12 +9,16 @@ use crate::error::{CliError, CliResult};
 
 /// Model settings from flags
 pub fn config(args: &ModelArgs) -> CliResult<ModelConfig> {
-    let provider = ProviderKind::from(args.provider);
+    let provider = args.provider.map_or_else(
+        || default_provider(env_secret("SYNAPSE_API_KEY").is_some()),
+        ProviderKind::from,
+    );
     let defaults = ModelConfig::default();
     let base_url = match (&args.base_url, provider) {
         (Some(url), _) => check_base_url(url)?,
         (None, ProviderKind::Anthropic) => defaults.base_url,
-        (None, _) => {
+        (None, ProviderKind::Synapse) => SYNAPSE_BASE_URL.to_owned(),
+        (None, ProviderKind::OpenaiCompatible) => {
             return Err(CliError::failed(
                 "This provider needs --base-url (the API address to send requests to).",
             ));
@@ -27,6 +31,16 @@ pub fn config(args: &ModelArgs) -> CliResult<ModelConfig> {
         model: args.model.clone(),
         fallbacks: !args.no_fallbacks,
     })
+}
+
+/// Synapse when its key is set, so an Omni key needs no extra flags,
+/// otherwise the Anthropic API directly
+const fn default_provider(has_synapse_key: bool) -> ProviderKind {
+    if has_synapse_key {
+        ProviderKind::Synapse
+    } else {
+        ProviderKind::Anthropic
+    }
 }
 
 /// Build the provider; credentials come from the environment only
@@ -60,7 +74,9 @@ fn env_secret(name: &str) -> Option<Secret> {
 
 const fn login_hint(provider: ProviderKind) -> &'static str {
     match provider {
-        ProviderKind::Anthropic => "Set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN).",
+        ProviderKind::Anthropic => {
+            "Set SYNAPSE_API_KEY (an Omni Synapse key) or ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN)."
+        }
         ProviderKind::Synapse => "Set SYNAPSE_API_KEY.",
         ProviderKind::OpenaiCompatible => "Set OPENAI_API_KEY if your endpoint needs a key.",
     }
@@ -101,7 +117,28 @@ fn check_base_url(raw: &str) -> CliResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::check_base_url;
+    use super::{ProviderKind, check_base_url, config, default_provider};
+    use crate::cli::{ModelArgs, ProviderArg};
+
+    #[test]
+    fn synapse_defaults_to_the_omni_gateway() {
+        let args = ModelArgs {
+            provider: Some(ProviderArg::Synapse),
+            base_url: None,
+            model: "claude-opus-5-5".to_owned(),
+            no_fallbacks: false,
+        };
+
+        let config = config(&args).unwrap();
+        assert_eq!(config.provider, ProviderKind::Synapse);
+        assert_eq!(config.base_url, can_opener_core::model::SYNAPSE_BASE_URL);
+    }
+
+    #[test]
+    fn synapse_is_the_default_when_its_key_is_set() {
+        assert_eq!(default_provider(true), ProviderKind::Synapse);
+        assert_eq!(default_provider(false), ProviderKind::Anthropic);
+    }
 
     #[test]
     fn plain_urls_pass() {

@@ -80,11 +80,12 @@ pub struct ReviewArgs {
 
 #[derive(Args)]
 pub struct ModelArgs {
-    /// Model provider; credentials come from the environment (`ANTHROPIC_API_KEY`,
-    /// `SYNAPSE_API_KEY`, or `OPENAI_API_KEY`)
-    #[arg(long, value_enum, default_value = "anthropic")]
-    pub provider: ProviderArg,
-    /// API base URL (required for synapse and openai-compatible)
+    /// Model provider; credentials come from the environment (`SYNAPSE_API_KEY`,
+    /// `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`). Default: synapse when
+    /// `SYNAPSE_API_KEY` is set, otherwise anthropic
+    #[arg(long, value_enum)]
+    pub provider: Option<ProviderArg>,
+    /// API base URL (default: the provider's own address; required for openai-compatible)
     #[arg(long)]
     pub base_url: Option<String>,
     /// Model id
