@@ -376,6 +376,27 @@ impl Run {
         saved
     }
 
+    /// Record a confirmed attestation and persist; an earlier one of the same kind is replaced
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be written
+    pub fn record_attestation(
+        &mut self,
+        attestation: crate::terms::Attestation,
+    ) -> crate::Result<()> {
+        let before = self.state.attestations.clone();
+        self.state
+            .attestations
+            .retain(|existing| existing.kind != attestation.kind);
+        self.state.attestations.push(attestation);
+        let saved = self.save();
+        if saved.is_err() {
+            self.state.attestations = before;
+        }
+        saved
+    }
+
     /// Forget the sign-off (a new audit report needs a new one) and persist; a no-op when unsigned
     ///
     /// # Errors
@@ -392,6 +413,27 @@ impl Run {
         }
 
         saved
+    }
+
+    /// Change the stack choice and persist; any resolved stack from the old choice is dropped
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be written
+    pub fn set_stack(&mut self, stack: crate::stages::stacks::StackChoice) -> crate::Result<()> {
+        if self.state.options.stack == stack {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut self.state.options.stack, stack);
+        let saved = self.save();
+        if saved.is_err() {
+            self.state.options.stack = before;
+            return saved;
+        }
+        match std::fs::remove_file(self.stack_dir()?.join("resolved.json")) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Whether every stage is done, a person signed off the audit report, and nothing the
@@ -845,5 +887,22 @@ mod tests {
         run.invalidate_from(Stage::Scout).unwrap();
 
         assert_eq!(run.state.completed, Vec::<Stage>::new());
+    }
+
+    #[test]
+    fn attestations_and_stack_choice_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Run::create(dir.path(), sample_state("20261217-153000-ab12")).unwrap();
+
+        run.record_attestation(Attestation::confirm(AttestationKind::OpenSourceTarget))
+            .unwrap();
+        run.record_attestation(Attestation::confirm(AttestationKind::Standard))
+            .unwrap();
+        run.set_stack(StackChoice::Mirror).unwrap();
+
+        let reopened = Run::open(dir.path(), "20261217-153000-ab12").unwrap();
+
+        assert_eq!(reopened.state.attestations.len(), 2);
+        assert_eq!(reopened.state.options.stack, StackChoice::Mirror);
     }
 }

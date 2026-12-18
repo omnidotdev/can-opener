@@ -269,6 +269,18 @@ pub fn approve_review(run: &Run, name: &str) -> Result<()> {
     )
 }
 
+/// Whether a person approved the current review notes and spec
+///
+/// # Errors
+///
+/// Returns an error when the filter folder cannot be created
+pub fn is_review_approved(run: &Run) -> Result<bool> {
+    Ok(review_approved(
+        &run.filter_dir()?,
+        &run.dir(Stage::Filter)?,
+    ))
+}
+
 /// Whether the current review notes and spec were approved
 fn review_approved(work: &Path, spec_dir: &Path) -> bool {
     let Ok(bytes) = std::fs::read(work.join(APPROVAL_FILE)) else {
