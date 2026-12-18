@@ -32,8 +32,12 @@ impl UsageLog {
     pub fn set(&mut self, stage: Stage, usage: Usage) {
         self.stages.insert(stage.name().to_owned(), usage);
 
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.stages) {
-            let _ = std::fs::write(&self.path, bytes);
+        let saved = serde_json::to_vec_pretty(&self.stages)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| std::fs::write(&self.path, bytes).map_err(|error| error.to_string()));
+
+        if let Err(error) = saved {
+            eprintln!("note: could not save the token usage ({error})");
         }
     }
 

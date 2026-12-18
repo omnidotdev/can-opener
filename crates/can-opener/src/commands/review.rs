@@ -35,7 +35,7 @@ pub fn run(ctx: &Ctx, args: &ReviewArgs) -> CliResult<()> {
         (None, true) => ui::ask("Type your name to approve this review", false)?,
         (None, false) => {
             return Err(CliError::paused(format!(
-                "Review needed. Read the items above, then run `can-opener review {id} --name <YOUR NAME>` in a terminal or with a name to approve."
+                "Review needed. Run `can-opener review {id}` in a terminal, or add --name <YOUR NAME> to approve after reading the items above."
             )));
         }
     };

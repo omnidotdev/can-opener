@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use assert_cmd::Command;
+use can_opener_core::license::LicenseKind;
 use can_opener_core::model::ModelConfig;
-use can_opener_core::run::{Run, RunOptions, RunState, Stage};
+use can_opener_core::run::{Run, RunOptions, RunState, Stage, Toggle};
+use can_opener_core::stages::scout::{LicenseInfo, ScoutReport};
 use can_opener_core::stages::stacks::StackChoice;
 use can_opener_core::target::Target;
-use can_opener_core::terms::{Acceptance, TERMS_TEXT, TERMS_VERSION};
+use can_opener_core::terms::{Acceptance, Attestation, AttestationKind, TERMS_TEXT, TERMS_VERSION};
 use predicates::prelude::*;
 
 struct Env {
@@ -106,6 +108,52 @@ fn fixture_run(out: &Path) -> Run {
     Run::create_new(out, state).unwrap()
 }
 
+/// Write a Scout report for `run`: open source (MIT) or no license detected
+fn write_scout(run: &Run, open_source: bool) {
+    let report = ScoutReport {
+        license: LicenseInfo {
+            id: open_source.then(|| "MIT".to_owned()),
+            source: None,
+            kind: if open_source {
+                LicenseKind::OpenSource
+            } else {
+                LicenseKind::ProprietaryOrUnknown
+            },
+        },
+        is_open_source: open_source,
+        alternatives: Vec::new(),
+        forks: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    std::fs::write(
+        run.dir(Stage::Scout).unwrap().join("report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A run with Scout and Study done, a Scout report, and no attestations
+fn studied_run(env: &Env, open_source: bool) -> Run {
+    let mut run = fixture_run(&env.out);
+
+    write_scout(&run, open_source);
+    run.mark_done(Stage::Scout).unwrap();
+    run.mark_done(Stage::Study).unwrap();
+
+    run
+}
+
+fn attested(env: &Env, id: &str) -> Vec<AttestationKind> {
+    Run::open(&env.out, id)
+        .unwrap()
+        .state
+        .attestations
+        .iter()
+        .map(|attestation| attestation.kind)
+        .collect()
+}
+
 #[test]
 fn terms_prints_the_full_text() {
     let env = Env::new();
@@ -176,7 +224,17 @@ fn a_name_matching_the_original_is_rejected_in_any_form() {
 
     env.accept();
 
-    for name in ["acmeflow", "AcmeFlow", "acme-flow", "ACME_FLOW"] {
+    for name in [
+        "acmeflow",
+        "AcmeFlow",
+        "acme-flow",
+        "ACME_FLOW",
+        "acmeflowfree",
+        "acmeflow2",
+        "AcmeFlowX",
+        "ＡＣＭＥＦＬＯＷ",
+        "acméflow",
+    ] {
         env.rebuild(name)
             .assert()
             .code(1)
@@ -239,15 +297,202 @@ fn yes_does_not_skip_the_attestation() {
 }
 
 #[test]
-fn yes_review_is_refused_for_unknown_license_targets() {
+fn yes_review_is_refused_for_unknown_license_targets_at_the_review_gate() {
+    let env = Env::new();
+
+    env.accept();
+
+    let mut run = studied_run(&env, false);
+
+    run.mark_done(Stage::Filter).unwrap();
+    run.record_attestation(Attestation::confirm(AttestationKind::Standard))
+        .unwrap();
+    std::fs::write(run.filter_dir().unwrap().join("REVIEW.md"), "- item\n").unwrap();
+
+    env.cmd()
+        .args(["resume", &run.state.id, "--yes-review"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--yes-review is not allowed"));
+}
+
+#[test]
+fn yes_review_is_only_checked_when_a_review_is_needed() {
+    let env = Env::new();
+
+    env.accept();
+
+    let mut run = studied_run(&env, false);
+
+    run.mark_done(Stage::Filter).unwrap();
+    run.record_attestation(Attestation::confirm(AttestationKind::Standard))
+        .unwrap();
+
+    // The flag is judged only at the review gate, not before Study or Filter
+    env.cmd()
+        .args([
+            "resume",
+            &run.state.id,
+            "--yes-review",
+            "--stop-after",
+            "filter",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Stopped after filter"));
+}
+
+#[test]
+fn resume_with_empty_attestations_asks_again() {
+    let env = Env::new();
+
+    env.accept();
+
+    let run = studied_run(&env, false);
+
+    env.cmd()
+        .args(["resume", &run.state.id, "--stop-after", "study"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "I have the right to study this target",
+        ))
+        .stdout(predicate::str::contains(
+            "license of this target is unknown",
+        ))
+        .stderr(predicate::str::contains("--attest"));
+
+    assert_eq!(attested(&env, &run.state.id).len(), 0);
+
+    env.cmd()
+        .args(["resume", &run.state.id, "--stop-after", "study", "--attest"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Stopped after study"));
+
+    assert_eq!(attested(&env, &run.state.id), [AttestationKind::Standard]);
+}
+
+#[test]
+fn resume_with_a_deleted_scout_report_errors() {
+    let env = Env::new();
+
+    env.accept();
+
+    let run = studied_run(&env, true);
+
+    std::fs::remove_file(run.dir(Stage::Scout).unwrap().join("report.json")).unwrap();
+
+    env.cmd()
+        .args(["resume", &run.state.id, "--attest", "--attest-open-source"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("scout report"))
+        .stderr(predicate::str::contains("can-opener rebuild"));
+
+    assert_eq!(attested(&env, &run.state.id).len(), 0);
+}
+
+#[test]
+fn open_source_targets_need_their_own_attestation() {
+    let env = Env::new();
+
+    env.accept();
+
+    let run = studied_run(&env, true);
+
+    env.cmd()
+        .args(["resume", &run.state.id, "--stop-after", "study", "--attest"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("already open source"))
+        .stderr(predicate::str::contains("--attest-open-source"));
+
+    assert_eq!(attested(&env, &run.state.id), [AttestationKind::Standard]);
+
+    env.cmd()
+        .args([
+            "resume",
+            &run.state.id,
+            "--stop-after",
+            "study",
+            "--attest-open-source",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        attested(&env, &run.state.id),
+        [AttestationKind::Standard, AttestationKind::OpenSourceTarget]
+    );
+}
+
+#[test]
+fn base_urls_with_credentials_or_queries_are_rejected_without_echo() {
+    let env = Env::new();
+
+    env.accept();
+
+    for url in [
+        "https://user:hunter2@llm.example.com/v1",
+        "https://llm.example.com/v1?key=hunter2",
+    ] {
+        env.rebuild("zenith")
+            .args(["--provider", "synapse", "--base-url", url])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("https://llm.example.com"))
+            .stderr(predicate::str::contains("hunter2").not());
+    }
+
+    assert!(!env.out.join(".can-opener").exists());
+}
+
+fn toggles_of_latest(env: &Env) -> Vec<Toggle> {
+    Run::latest(&env.out)
+        .unwrap()
+        .unwrap()
+        .state
+        .options
+        .toggles
+}
+
+#[test]
+fn toggles_default_to_all_three_and_none_opts_out() {
     let env = Env::new();
 
     env.accept();
     env.rebuild("zenith")
-        .args(["--yes-review", "--attest"])
+        .args(["--stop-after", "scout"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        toggles_of_latest(&env),
+        [Toggle::NoTelemetry, Toggle::Offline, Toggle::SelfHost]
+    );
+
+    std::fs::remove_dir_all(env.out.join(".can-opener")).unwrap();
+    env.rebuild("zenith")
+        .args(["--stop-after", "scout", "--toggle", "none"])
+        .assert()
+        .success();
+
+    assert_eq!(toggles_of_latest(&env).len(), 0);
+
+    std::fs::remove_dir_all(env.out.join(".can-opener")).unwrap();
+    env.rebuild("zenith")
+        .args(["--stop-after", "scout", "--toggle", "offline,offline"])
+        .assert()
+        .success();
+
+    assert_eq!(toggles_of_latest(&env), [Toggle::Offline]);
+
+    env.rebuild("zenith")
+        .args(["--toggle", "none,offline"])
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("--yes-review is not allowed"));
+        .stderr(predicate::str::contains("cannot be combined"));
 }
 
 #[test]
@@ -341,7 +586,7 @@ fn review_pauses_without_a_name_then_approves_with_one() {
     env.cmd()
         .args(["review", &run.state.id])
         .assert()
-        .code(2)
+        .code(4)
         .stdout(predicate::str::contains("check the pricing wording"))
         .stderr(predicate::str::contains("Review needed"));
 
@@ -395,29 +640,28 @@ fn audit_needs_verify_first() {
 }
 
 #[test]
-fn resume_stops_at_review_with_exit_two() {
+fn resume_stops_at_review_with_exit_four() {
     let env = Env::new();
 
     env.accept();
 
-    let mut run = fixture_run(&env.out);
+    let mut run = studied_run(&env, false);
 
-    for stage in [Stage::Scout, Stage::Study, Stage::Filter] {
-        run.mark_done(stage).unwrap();
-    }
-
+    run.mark_done(Stage::Filter).unwrap();
+    run.record_attestation(Attestation::confirm(AttestationKind::Standard))
+        .unwrap();
     std::fs::write(run.filter_dir().unwrap().join("REVIEW.md"), "- item\n").unwrap();
-
-    // Scout's report is missing, so `--yes-review` must be refused rather than trusted
-    env.cmd()
-        .args(["resume", &run.state.id, "--yes-review"])
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains("--yes-review is not allowed"));
 
     env.cmd()
         .args(["resume", &run.state.id])
         .assert()
-        .code(2)
+        .code(4)
         .stderr(predicate::str::contains("can-opener review"));
+}
+
+#[test]
+fn usage_errors_keep_exit_code_two() {
+    let env = Env::new();
+
+    env.cmd().arg("--no-such-flag").assert().code(2);
 }

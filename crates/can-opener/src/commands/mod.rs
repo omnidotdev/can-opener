@@ -28,6 +28,8 @@ pub struct Ctx {
 }
 
 pub async fn dispatch(cli: Cli) -> CliResult<()> {
+    crate::interrupt::install();
+
     let out = std::path::absolute(&cli.out).unwrap_or(cli.out);
     let ctx = Ctx {
         out,

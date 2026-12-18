@@ -6,15 +6,29 @@ use can_opener_core::run::{Run, RunOptions, RunState, Stage, Toggle};
 use can_opener_core::stages::stacks::StackChoice;
 use can_opener_core::target::Target;
 use can_opener_core::terms;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use super::pipeline::{self, Gates};
 use super::{Ctx, model, open_run};
-use crate::cli::{RebuildArgs, ResumeArgs, SetupArgs, SpecArgs};
+use crate::cli::{RebuildArgs, ResumeArgs, SetupArgs, SpecArgs, ToggleArg};
 use crate::error::{CliError, CliResult};
 use crate::ui;
 
 /// Longest new name accepted, in characters
 const MAX_NAME: usize = 100;
+
+/// Every behavior change, in display order, with its picker label
+const ALL_TOGGLES: [(Toggle, &str); 3] = [
+    (Toggle::NoTelemetry, "No telemetry or analytics"),
+    (Toggle::Offline, "Work without network access"),
+    (
+        Toggle::SelfHost,
+        "Make every hosted dependency self-hostable",
+    ),
+];
+
+/// Shortest forbidden name that is also matched inside a longer joined name
+const SUBSTRING_MIN: usize = 5;
 
 pub async fn rebuild(ctx: &Ctx, args: RebuildArgs) -> CliResult<()> {
     let stack_given = args.setup.stack.is_some();
@@ -146,25 +160,30 @@ fn choose_license(flag: Option<&str>, ask: bool) -> CliResult<String> {
 
 fn choose_toggles(setup: &SetupArgs, ask: bool) -> CliResult<Vec<Toggle>> {
     if !setup.toggle.is_empty() {
-        let mut toggles: Vec<Toggle> = setup.toggle.iter().map(|toggle| (*toggle).into()).collect();
+        let none = setup
+            .toggle
+            .iter()
+            .any(|toggle| matches!(toggle, ToggleArg::None));
+        let mut toggles: Vec<Toggle> = setup.toggle.iter().filter_map(|t| t.toggle()).collect();
 
+        if none && !toggles.is_empty() {
+            return Err(CliError::failed(
+                "--toggle none cannot be combined with other toggles.",
+            ));
+        }
+
+        toggles.sort_by_key(|toggle| ALL_TOGGLES.iter().position(|(t, _)| t == toggle));
         toggles.dedup();
 
         return Ok(toggles);
     }
 
+    // Every toggle is on unless the user opts out with `--toggle none` or unticks it in the picker
     if !ask {
-        return Ok(Vec::new());
+        return Ok(ALL_TOGGLES.iter().map(|(toggle, _)| *toggle).collect());
     }
 
-    let all = [
-        (Toggle::NoTelemetry, "No telemetry or analytics"),
-        (Toggle::Offline, "Work without network access"),
-        (
-            Toggle::SelfHost,
-            "Make every hosted dependency self-hostable",
-        ),
-    ];
+    let all = ALL_TOGGLES;
     let items: Vec<(String, bool)> = all
         .iter()
         .map(|(_, label)| ((*label).to_owned(), true))
@@ -185,29 +204,48 @@ pub fn check_name(run: &Run, name: &str) -> CliResult<()> {
     })
 }
 
-/// The forbidden name `name` equals in any separator form, or (for names that are not single
-/// generic words) contains as whole words
+/// Lowercase-preserving form of `text` for comparison: NFKC (so fullwidth letters become plain
+/// ones), then diacritics stripped
+fn fold(text: &str) -> String {
+    text.nfkc()
+        .collect::<String>()
+        .nfd()
+        .filter(|ch| !is_combining_mark(*ch))
+        .collect()
+}
+
+/// Words of `text` after folding
+fn words(text: &str) -> Vec<String> {
+    leak::name_tokens(&fold(text))
+}
+
+/// The forbidden name `name` equals in any separator form, or contains as whole words; a longer
+/// forbidden name (5 or more characters) is also found inside the joined form, so `QuillPadFree`
+/// and `quillpad2` clash with `quillpad` while a short generic name stays whole-word only
 fn clash(name: &str, forbidden: &ForbiddenNames) -> Option<String> {
-    let words = leak::name_tokens(name);
+    let words = words(name);
     let joined = words.concat();
 
     for flagged in &forbidden.flag {
-        if leak::name_tokens(flagged).concat() == joined {
+        if self::words(flagged).concat() == joined {
             return Some(flagged.clone());
         }
     }
 
     for hard in &forbidden.hard {
-        let hard_words = leak::name_tokens(hard);
+        let hard_words = self::words(hard);
 
         if hard_words.is_empty() {
             continue;
         }
 
-        if hard_words.concat() == joined
+        let hard_joined = hard_words.concat();
+
+        if hard_joined == joined
             || words
                 .windows(hard_words.len())
                 .any(|window| window == hard_words.as_slice())
+            || (hard_joined.chars().count() >= SUBSTRING_MIN && joined.contains(&hard_joined))
         {
             return Some(hard.clone());
         }
@@ -244,6 +282,42 @@ mod tests {
 
         assert!(clash("acmeflow-lite", &forbidden).is_some());
         assert!(clash("sunflow", &forbidden).is_none());
+    }
+
+    #[test]
+    fn long_names_clash_inside_a_longer_joined_name() {
+        let forbidden = names(&["QuillPad"], &[]);
+
+        for name in ["quillpadfree", "quillpad2", "QuillPadX", "my-quillpad"] {
+            assert!(clash(name, &forbidden).is_some(), "{name}");
+        }
+
+        assert!(clash("quill", &forbidden).is_none());
+    }
+
+    #[test]
+    fn short_names_clash_only_as_whole_words() {
+        let forbidden = names(&["Acme"], &[]);
+
+        assert!(clash("acme-lite", &forbidden).is_some());
+        assert!(clash("acmeish", &forbidden).is_none());
+    }
+
+    #[test]
+    fn fullwidth_and_accented_forms_clash() {
+        let forbidden = names(&["quillpad"], &[]);
+
+        for name in [
+            "ｑｕｉｌｌｐａｄ",
+            "Quíllpàd",
+            "QUILLPAD",
+            "Quillpad\u{301}",
+            "ｑｕｉｌｌｐａｄ２",
+        ] {
+            assert!(clash(name, &forbidden).is_some(), "{name}");
+        }
+
+        assert!(clash("zenith", &forbidden).is_none());
     }
 
     #[test]

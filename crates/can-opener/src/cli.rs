@@ -108,7 +108,7 @@ pub struct SetupArgs {
     /// mirror, typescript, rust, python, go, or a description of your own
     #[arg(long)]
     pub stack: Option<String>,
-    /// Behavior changes (default: none, or a picker in a terminal)
+    /// Behavior changes (default: all three, or a picker in a terminal); `none` turns them all off
     #[arg(long, value_enum, value_delimiter = ',')]
     pub toggle: Vec<ToggleArg>,
     /// A sample data export from the original, used to build an importer
@@ -121,7 +121,7 @@ pub struct SetupArgs {
 #[derive(Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct GateArgs {
-    /// Accept defaults instead of asking pickers; never skips terms, attestations, or sign-off
+    /// Accept the defaults instead of asking pickers; never skips terms, attestations, review, or sign-off
     #[arg(long)]
     pub yes: bool,
     /// Skip the human review of the clean spec (refused for open source or unknown-license targets)
@@ -195,14 +195,18 @@ pub enum ToggleArg {
     NoTelemetry,
     Offline,
     SelfHost,
+    /// No behavior changes at all
+    None,
 }
 
-impl From<ToggleArg> for Toggle {
-    fn from(value: ToggleArg) -> Self {
-        match value {
-            ToggleArg::NoTelemetry => Self::NoTelemetry,
-            ToggleArg::Offline => Self::Offline,
-            ToggleArg::SelfHost => Self::SelfHost,
+impl ToggleArg {
+    /// The toggle this flag value turns on; `none` turns nothing on
+    pub const fn toggle(self) -> Option<Toggle> {
+        match self {
+            Self::NoTelemetry => Some(Toggle::NoTelemetry),
+            Self::Offline => Some(Toggle::Offline),
+            Self::SelfHost => Some(Toggle::SelfHost),
+            Self::None => None,
         }
     }
 }

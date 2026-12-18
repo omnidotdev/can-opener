@@ -9,7 +9,7 @@ use can_opener_core::Error as CoreError;
 pub enum CliError {
     /// Something went wrong (exit 1)
     Failed(String),
-    /// Human input is needed before the run can go on (exit 2)
+    /// Human input is needed before the run can go on (exit 4)
     Paused(String),
     /// The audit found a problem (exit 3)
     AuditFailed(String),
@@ -29,7 +29,7 @@ impl CliError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::Failed(_) => 1,
-            Self::Paused(_) => 2,
+            Self::Paused(_) => 4,
             Self::AuditFailed(_) => 3,
             Self::Interrupted(_) => 130,
         }
@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn exit_codes_match_the_contract() {
         assert_eq!(CliError::failed("x").exit_code(), 1);
-        assert_eq!(CliError::paused("x").exit_code(), 2);
+        assert_eq!(CliError::paused("x").exit_code(), 4);
         assert_eq!(CliError::AuditFailed("x".into()).exit_code(), 3);
     }
 

@@ -4,6 +4,7 @@ use std::future::Future;
 
 use can_opener_core::Error as CoreError;
 use can_opener_core::audit;
+use can_opener_core::license::LicenseKind;
 use can_opener_core::model::Provider;
 use can_opener_core::run::{Run, Stage};
 use can_opener_core::stages::audit::{self as audit_stage, AuditOutcome};
@@ -58,6 +59,9 @@ impl Gates {
 /// Run every stage that is not done yet, up to the stop point
 pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     let id = run.state.id.clone();
+
+    crate::interrupt::set_run(&id);
+
     let mut usage = UsageLog::load(run);
     let needs_model = !gates.stops_after(Stage::Scout)
         && run.next_stage().is_some_and(|stage| stage <= Stage::Verify);
@@ -67,13 +71,16 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
         None
     };
 
+    let mut scout_shown = false;
+
     if !run.state.completed.contains(&Stage::Scout) {
-        timed("scout", &id, scout::run(run, &scout_cmd::config())).await?;
+        timed("scout", scout::run(run, &scout_cmd::config())).await?;
         run.mark_done(Stage::Scout)?;
         rebuild::check_name(run, &run.state.options.new_name.clone())?;
 
         if let Some(report) = show::read_scout(run) {
             show::print_scout(&report);
+            scout_shown = true;
         }
     }
 
@@ -82,22 +89,23 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
         return Ok(());
     }
 
-    let scout_report = show::read_scout(run);
+    // Scout is done here, so a missing or unreadable report must stop the run: reading it as
+    // "not open source" would skip the open source attestation
+    let scout_report = show::read_scout(run).ok_or_else(|| {
+        CliError::failed(format!(
+            "The scout report of run {id} is missing or unreadable, so the license of the target is unknown. Start again with `can-opener rebuild`, or re-run scout for this target."
+        ))
+    })?;
 
-    check_yes_review(run, gates)?;
-
-    if !run.state.completed.contains(&Stage::Study) {
-        attest(ctx, run, gates, scout_report.as_ref())?;
-    }
+    // Always checked, whichever stages are done, so a run resumed with empty attestations asks again
+    attest(ctx, run, gates, &scout_report, scout_shown)?;
 
     let provider = provider.as_deref();
 
     if !run.state.completed.contains(&Stage::Study) {
         let outcome = match &run.state.target {
-            Target::Repo { .. } => {
-                timed("study", &id, study::run_repo(run, need(provider)?)).await?
-            }
-            Target::Web { .. } => timed("study", &id, study::run_web(run, need(provider)?)).await?,
+            Target::Repo { .. } => timed("study", study::run_repo(run, need(provider)?)).await?,
+            Target::Web { .. } => timed("study", study::run_web(run, need(provider)?)).await?,
         };
 
         println!("  {} features found", outcome.features);
@@ -117,7 +125,7 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     if !run.state.completed.contains(&Stage::Filter) {
         pick_stack(ctx, run, gates)?;
 
-        let outcome = timed("filter", &id, filter::run(run, need(provider)?)).await?;
+        let outcome = timed("filter", filter::run(run, need(provider)?)).await?;
 
         println!("  {} features in the clean spec", outcome.features);
         record(run, &mut usage, Stage::Filter, outcome.usage);
@@ -125,7 +133,9 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
 
     if gates.stops_after(Stage::Filter) {
         if filter::needs_review(run)? && !build::is_review_approved(run)? {
-            println!("  The spec has items for review. Run `can-opener review {id}`.");
+            println!(
+                "  The spec has items for review. Run `can-opener review {id}`, then `can-opener resume {id}`."
+            );
         }
 
         stopped(run, Stage::Filter);
@@ -139,7 +149,6 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
 
         let outcome = timed(
             "build",
-            &id,
             build::run(run, need(provider)?, &DockerSandboxFactory),
         )
         .await?;
@@ -159,7 +168,6 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
 
         let outcome = timed(
             "verify",
-            &id,
             verify::run(run, need(provider)?, &DockerSandboxFactory),
         )
         .await?;
@@ -204,17 +212,10 @@ fn stopped(run: &Run, stage: Stage) {
     );
 }
 
-/// Show a spinner while `work` runs; Ctrl-C ends it and leaves the run resumable
-async fn timed<T>(
-    label: &str,
-    run_id: &str,
-    work: impl Future<Output = Result<T, CoreError>>,
-) -> CliResult<T> {
+/// Show a spinner while `work` runs; Ctrl-C is handled for the whole command by `interrupt`
+async fn timed<T>(label: &str, work: impl Future<Output = Result<T, CoreError>>) -> CliResult<T> {
     let spinner = Spinner::start(label);
-    let result = tokio::select! {
-        result = work => result.map_err(CliError::from),
-        _ = tokio::signal::ctrl_c() => Err(CliError::Interrupted(Some(run_id.to_owned()))),
-    };
+    let result = work.await.map_err(CliError::from);
 
     spinner.finish(if result.is_ok() { "done" } else { "stopped" });
 
@@ -232,11 +233,17 @@ fn check_yes_review(run: &Run, gates: &Gates) -> CliResult<()> {
     Ok(())
 }
 
-/// Show and record the attestations before Study
-fn attest(ctx: &Ctx, run: &mut Run, gates: &Gates, report: Option<&ScoutReport>) -> CliResult<()> {
+/// Show and record the attestations every model stage needs; those already on record are skipped
+fn attest(
+    ctx: &Ctx,
+    run: &mut Run,
+    gates: &Gates,
+    report: &ScoutReport,
+    scout_shown: bool,
+) -> CliResult<()> {
     let mut kinds = vec![AttestationKind::Standard];
 
-    if report.is_some_and(|report| report.is_open_source) {
+    if report.is_open_source {
         kinds.push(AttestationKind::OpenSourceTarget);
     }
 
@@ -253,7 +260,16 @@ fn attest(ctx: &Ctx, run: &mut Run, gates: &Gates, report: Option<&ScoutReport>)
         if kind == AttestationKind::OpenSourceTarget {
             println!("\nThis target is already open source.");
 
-            if let Some(report) = report {
+            if !scout_shown {
+                show::print_scout(report);
+            }
+        } else if report.license.kind == LicenseKind::ProprietaryOrUnknown {
+            // The license could not be confirmed as closed, so show what else exists first
+            if report.license.id.is_none() {
+                println!("\nThe license of this target is unknown.");
+            }
+
+            if !scout_shown {
                 show::print_scout(report);
             }
         }
@@ -356,9 +372,12 @@ fn review_gate(ctx: &Ctx, run: &Run, gates: &Gates) -> CliResult<()> {
 /// Run the audit off the async threads; reloads `run` afterwards
 pub async fn run_audit(ctx: &Ctx, run: &mut Run) -> CliResult<AuditOutcome> {
     let id = run.state.id.clone();
+
+    crate::interrupt::set_run(&id);
+
     let out = ctx.out.clone();
     let task_id = id.clone();
-    let result = timed("audit", &id, async move {
+    let result = timed("audit", async move {
         tokio::task::spawn_blocking(move || {
             let mut run = Run::open(&out, &task_id)?;
 
