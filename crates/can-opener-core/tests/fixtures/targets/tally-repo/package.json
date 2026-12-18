@@ -1,0 +1,7 @@
+{
+  "name": "tallyfold",
+  "version": "0.3.0",
+  "license": "MIT",
+  "main": "src/index.js",
+  "description": "Small helpers for counting things"
+}
