@@ -90,6 +90,7 @@ fn fixture_run(out: &Path) -> Run {
         canaries: Vec::new(),
         allowed_names: Vec::new(),
         allow_partial_leak_corpus: false,
+        max_original_requests: None,
         max_build_tokens: None,
     };
     let acceptance = Acceptance {
