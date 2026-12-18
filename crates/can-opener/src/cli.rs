@@ -124,7 +124,7 @@ pub struct GateArgs {
     /// Accept the defaults instead of asking pickers; never skips terms, attestations, review, or sign-off
     #[arg(long)]
     pub yes: bool,
-    /// Skip the human review of the clean spec (refused for open source or unknown-license targets)
+    /// Skip the human review of the clean spec (refused for open source, unknown-license, and web targets)
     #[arg(long)]
     pub yes_review: bool,
     /// Confirm the standard attestation (the text is printed) without a prompt

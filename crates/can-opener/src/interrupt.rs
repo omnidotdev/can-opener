@@ -8,6 +8,12 @@ use can_opener_core::sandbox::Sandbox;
 /// Exit code for a command ended by SIGINT
 const EXIT_INTERRUPTED: i32 = 130;
 
+/// Exit code for a command ended by SIGTERM
+const EXIT_TERMINATED: i32 = 143;
+
+/// Exit code for a command ended by SIGHUP
+const EXIT_HANGUP: i32 = 129;
+
 /// Longest the sandbox teardown may take before the process exits anyway
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -27,18 +33,26 @@ fn current_run() -> Option<String> {
         .clone()
 }
 
-/// A stream of SIGINT events
+/// Streams of the signals that stop the command: Ctrl-C, terminate, and hangup
 struct Interrupts {
     #[cfg(unix)]
-    stream: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hup: tokio::signal::unix::Signal,
 }
 
 impl Interrupts {
     #[cfg(unix)]
     fn new() -> Option<Self> {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .ok()
-            .map(|stream| Self { stream })
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Some(Self {
+            int: signal(SignalKind::interrupt()).ok()?,
+            term: signal(SignalKind::terminate()).ok()?,
+            hup: signal(SignalKind::hangup()).ok()?,
+        })
     }
 
     #[cfg(not(unix))]
@@ -47,29 +61,39 @@ impl Interrupts {
         Some(Self {})
     }
 
-    /// Wait for the next Ctrl-C
+    /// Wait for the next signal and return the exit code it maps to
     #[cfg(unix)]
-    async fn next(&mut self) -> bool {
-        self.stream.recv().await.is_some()
+    async fn next(&mut self) -> Option<i32> {
+        tokio::select! {
+            got = self.int.recv() => got.map(|()| EXIT_INTERRUPTED),
+            got = self.term.recv() => got.map(|()| EXIT_TERMINATED),
+            got = self.hup.recv() => got.map(|()| EXIT_HANGUP),
+        }
     }
 
     #[cfg(not(unix))]
-    async fn next(&mut self) -> bool {
-        tokio::signal::ctrl_c().await.is_ok()
+    async fn next(&mut self) -> Option<i32> {
+        tokio::signal::ctrl_c()
+            .await
+            .ok()
+            .map(|()| EXIT_INTERRUPTED)
     }
 }
 
-/// Start the handler task; the first Ctrl-C stops the command, a second one exits at once
+/// Start the handler task; the first signal stops the command, a second one exits at once
 pub fn install() {
-    // Register before spawning so a Ctrl-C right after startup is not missed
+    // Register before spawning so a signal right after startup is not missed
     let Some(mut interrupts) = Interrupts::new() else {
         return;
     };
 
     tokio::spawn(async move {
-        if !interrupts.next().await {
+        let Some(code) = interrupts.next().await else {
             return;
-        }
+        };
+
+        // A spinner or prompt may have hidden the cursor, and exiting here skips its cleanup
+        restore_cursor();
 
         let run = current_run();
 
@@ -79,7 +103,7 @@ pub fn install() {
         }
 
         if let Some(run) = run {
-            // A second Ctrl-C skips the teardown
+            // A second signal skips the teardown
             tokio::select! {
                 () = teardown(&run) => {}
                 _ = interrupts.next() => {}
@@ -87,8 +111,14 @@ pub fn install() {
         }
 
         // Exit directly: destructors do not run, and a blocking audit cannot be waited on
-        std::process::exit(EXIT_INTERRUPTED);
+        std::process::exit(code);
     });
+}
+
+/// Show the terminal cursor again
+fn restore_cursor() {
+    let _ = console::Term::stderr().show_cursor();
+    let _ = console::Term::stdout().show_cursor();
 }
 
 /// Best-effort removal of the run's sandbox containers and network

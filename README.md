@@ -37,7 +37,7 @@ Before the first run, read and accept the terms (`can-opener terms`, then `can-o
 
 ```sh
 can-opener terms --accept
-export ANTHROPIC_API_KEY=...        # or: ant auth login
+export ANTHROPIC_API_KEY=...        # or: ANTHROPIC_AUTH_TOKEN
 
 can-opener rebuild https://github.com/acme/widget --name gizmo
 can-opener rebuild https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host

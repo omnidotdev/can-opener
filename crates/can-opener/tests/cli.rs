@@ -266,8 +266,9 @@ fn missing_credentials_get_login_guidance() {
         .env_remove("ANTHROPIC_API_KEY")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("ant auth login"))
-        .stderr(predicate::str::contains("ANTHROPIC_API_KEY"));
+        .stderr(predicate::str::contains("ant auth login").not())
+        .stderr(predicate::str::contains("ANTHROPIC_API_KEY"))
+        .stderr(predicate::str::contains("ANTHROPIC_AUTH_TOKEN"));
 }
 
 #[test]

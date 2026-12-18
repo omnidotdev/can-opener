@@ -242,9 +242,11 @@ name = "can-opener"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "async-trait",
  "can-opener-core",
  "cargo-husky",
  "clap",
+ "console",
  "dialoguer",
  "indicatif",
  "predicates",

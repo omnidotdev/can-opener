@@ -60,7 +60,7 @@ fn env_secret(name: &str) -> Option<Secret> {
 
 const fn login_hint(provider: ProviderKind) -> &'static str {
     match provider {
-        ProviderKind::Anthropic => "Sign in with `ant auth login`, or set ANTHROPIC_API_KEY.",
+        ProviderKind::Anthropic => "Set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN).",
         ProviderKind::Synapse => "Set SYNAPSE_API_KEY.",
         ProviderKind::OpenaiCompatible => "Set OPENAI_API_KEY if your endpoint needs a key.",
     }

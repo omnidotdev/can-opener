@@ -15,7 +15,7 @@ use can_opener_core::stages::{filter, study, verify};
 use can_opener_core::target::Target;
 use can_opener_core::terms::{Attestation, AttestationKind, REPORT_DISCLAIMER};
 
-use super::usage::UsageLog;
+use super::usage::{Metered, UsageLog, since};
 use super::{Ctx, model, rebuild, scout as scout_cmd, show};
 use crate::cli::GateArgs;
 use crate::error::{CliError, CliResult};
@@ -57,6 +57,7 @@ impl Gates {
 }
 
 /// Run every stage that is not done yet, up to the stop point
+#[allow(clippy::too_many_lines)]
 pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     let id = run.state.id.clone();
 
@@ -65,11 +66,14 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     let mut usage = UsageLog::load(run);
     let needs_model = !gates.stops_after(Stage::Scout)
         && run.next_stage().is_some_and(|stage| stage <= Stage::Verify);
-    let provider = if needs_model {
-        Some(model::provider(&run.state.options.model)?)
+    let metered = if needs_model {
+        Some(Metered::new(model::provider(&run.state.options.model)?))
     } else {
         None
     };
+
+    // Before any model call, so a missing tool does not cost a stage of tokens
+    check_prereqs(run, gates).await?;
 
     let mut scout_shown = false;
 
@@ -100,13 +104,22 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     // Always checked, whichever stages are done, so a run resumed with empty attestations asks again
     attest(ctx, run, gates, &scout_report, scout_shown)?;
 
-    let provider = provider.as_deref();
+    let provider = metered.as_ref().map(|metered| metered as &dyn Provider);
+    let meter = || metered.as_ref().map(Metered::total).unwrap_or_default();
 
     if !run.state.completed.contains(&Stage::Study) {
-        let outcome = match &run.state.target {
-            Target::Repo { .. } => timed("study", study::run_repo(run, need(provider)?)).await?,
-            Target::Web { .. } => timed("study", study::run_web(run, need(provider)?)).await?,
+        let before = meter();
+        let result = match &run.state.target {
+            Target::Repo { .. } => timed("study", study::run_repo(run, need(provider)?)).await,
+            Target::Web { .. } => timed("study", study::run_web(run, need(provider)?)).await,
         };
+        let outcome = settle(
+            run,
+            &mut usage,
+            Stage::Study,
+            &since(&meter(), &before),
+            result,
+        )?;
 
         println!("  {} features found", outcome.features);
 
@@ -114,7 +127,7 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
             println!("  note: {warning}");
         }
 
-        record(run, &mut usage, Stage::Study, outcome.usage);
+        record(run, &mut usage, Stage::Study, &outcome.usage);
     }
 
     if gates.stops_after(Stage::Study) {
@@ -125,10 +138,18 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     if !run.state.completed.contains(&Stage::Filter) {
         pick_stack(ctx, run, gates)?;
 
-        let outcome = timed("filter", filter::run(run, need(provider)?)).await?;
+        let before = meter();
+        let result = timed("filter", filter::run(run, need(provider)?)).await;
+        let outcome = settle(
+            run,
+            &mut usage,
+            Stage::Filter,
+            &since(&meter(), &before),
+            result,
+        )?;
 
         println!("  {} features in the clean spec", outcome.features);
-        record(run, &mut usage, Stage::Filter, outcome.usage);
+        record(run, &mut usage, Stage::Filter, &outcome.usage);
     }
 
     if gates.stops_after(Stage::Filter) {
@@ -145,17 +166,25 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     review_gate(ctx, run, gates)?;
 
     if !run.state.completed.contains(&Stage::Build) {
-        crate::prereq::require_docker()?;
+        crate::prereq::require_docker().await?;
 
-        let outcome = timed(
+        let before = meter();
+        let result = timed(
             "build",
             build::run(run, need(provider)?, &DockerSandboxFactory),
         )
-        .await?;
+        .await;
+        let outcome = settle(
+            run,
+            &mut usage,
+            Stage::Build,
+            &since(&meter(), &before),
+            result,
+        )?;
         let tests = if outcome.tests_passed { "pass" } else { "fail" };
 
         println!("  {} files, tests {tests}", outcome.files);
-        record(run, &mut usage, Stage::Build, outcome.usage);
+        record(run, &mut usage, Stage::Build, &outcome.usage);
     }
 
     if gates.stops_after(Stage::Build) {
@@ -164,16 +193,24 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     }
 
     if !run.state.completed.contains(&Stage::Verify) {
-        crate::prereq::require_docker()?;
+        crate::prereq::require_docker().await?;
 
-        let outcome = timed(
+        let before = meter();
+        let result = timed(
             "verify",
             verify::run(run, need(provider)?, &DockerSandboxFactory),
         )
-        .await?;
+        .await;
+        let outcome = settle(
+            run,
+            &mut usage,
+            Stage::Verify,
+            &since(&meter(), &before),
+            result,
+        )?;
 
         println!("  {}", outcome.headline.text);
-        record(run, &mut usage, Stage::Verify, outcome.usage);
+        record(run, &mut usage, Stage::Verify, &outcome.usage);
     }
 
     if gates.stops_after(Stage::Verify) {
@@ -196,12 +233,52 @@ fn need(provider: Option<&dyn Provider>) -> CliResult<&dyn Provider> {
     provider.ok_or_else(|| CliError::failed("No model provider is available for this stage."))
 }
 
-fn record(run: &Run, usage: &mut UsageLog, stage: Stage, used: can_opener_core::model::Usage) {
+fn record(run: &Run, usage: &mut UsageLog, stage: Stage, used: &can_opener_core::model::Usage) {
     println!(
         "  {}",
-        ui::describe_usage(&run.state.options.model.model, &used)
+        ui::describe_usage(&run.state.options.model.model, used)
     );
-    usage.set(stage, used);
+    usage.add(stage, used);
+}
+
+/// Pass a stage result through; when the stage failed, record the tokens it used first
+///
+/// `used` is what the model provider counted during the stage, since a failed stage returns no
+/// outcome of its own
+fn settle<T>(
+    run: &Run,
+    usage: &mut UsageLog,
+    stage: Stage,
+    used: &can_opener_core::model::Usage,
+    result: CliResult<T>,
+) -> CliResult<T> {
+    if result.is_err() && *used != can_opener_core::model::Usage::default() {
+        usage.add(stage, used);
+        println!(
+            "  {} (stage failed)",
+            ui::describe_usage(&run.state.options.model.model, used)
+        );
+        print_usage(run, usage);
+    }
+
+    result
+}
+
+/// Check the tools the remaining stages need, before any model call
+async fn check_prereqs(run: &Run, gates: &Gates) -> CliResult<()> {
+    let remaining = |stage: Stage| {
+        !run.state.completed.contains(&stage) && gates.stop_after.is_none_or(|stop| stage <= stop)
+    };
+
+    if remaining(Stage::Study) && matches!(run.state.target, Target::Web { .. }) {
+        crate::prereq::require_chromium()?;
+    }
+
+    if remaining(Stage::Build) || remaining(Stage::Verify) {
+        crate::prereq::require_docker().await?;
+    }
+
+    Ok(())
 }
 
 fn stopped(run: &Run, stage: Stage) {
