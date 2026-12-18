@@ -17,6 +17,24 @@ use crate::{Error, Result};
 
 const DEFAULT_MAX_TURNS: usize = 200;
 const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Waits before each retry of a request that failed in a transient way
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+];
+
+/// Tool results older than this many messages may be trimmed from the history
+const KEEP_RECENT_MESSAGES: usize = 12;
+
+/// Bytes of older tool results that trigger a trim; trimming in batches keeps the prompt cache
+/// valid between trims
+const TRIM_THRESHOLD_BYTES: usize = 400_000;
+
+/// Results shorter than this are not worth trimming
+const MIN_TRIM_BYTES: usize = 200;
+
+const TRIMMED: &str = "[earlier tool output trimmed]";
 const INVALID_JSON: &str = "INVALID_JSON: tool input was not valid JSON; send the call again";
 const TRUNCATED: &str =
     "Truncated by max_tokens before this call finished; send it again, smaller if needed";
@@ -65,7 +83,7 @@ pub struct Conversation {
     turn: Turn,
     recorded: usize,
     sent: usize,
-    // Input plus output tokens sent so far, across every call on this conversation
+    // Input, output, and cache tokens used so far, across every call on this conversation
     spent: u64,
 }
 
@@ -85,8 +103,11 @@ pub struct Agent<'a> {
     pub max_turns: usize,
     /// Longest one tool call may run before it becomes a `TIMEOUT` error (default 15 minutes)
     pub tool_timeout: Duration,
-    /// Most input plus output tokens one conversation may use across all its calls, when set
+    /// Most tokens (input, output, cache writes, and a tenth of cache reads) one conversation may use across
+    /// all its calls, when set
     pub token_budget: Option<u64>,
+    /// Waits before each retry of a request that failed in a transient way; one entry per retry
+    pub retry_delays: Vec<Duration>,
     /// Folder for the stage transcripts
     pub transcript_dir: PathBuf,
     // Specs read once at construction; `tools` must not be changed afterwards
@@ -133,6 +154,7 @@ impl<'a> Agent<'a> {
             max_turns: DEFAULT_MAX_TURNS,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             token_budget: None,
+            retry_delays: RETRY_DELAYS.to_vec(),
             transcript_dir,
             specs,
         })
@@ -150,7 +172,9 @@ impl<'a> Agent<'a> {
         self.continue_with(&mut conversation, task).await
     }
 
-    /// Cap the input plus output tokens a conversation may use across all its calls
+    /// Cap the tokens a conversation may use across all its calls
+    ///
+    /// Input, output, and cache writes count in full, cache reads at a tenth
     ///
     /// The request that crosses the cap still completes; the call then fails with a stage error
     #[must_use]
@@ -217,14 +241,16 @@ impl<'a> Agent<'a> {
                 return Err(self.stage_error("turn limit reached"));
             }
 
-            let reply = self.provider.send(turn).await?;
+            trim_old_tool_results(&mut turn.messages);
+
+            let reply = self.send_with_retry(turn, &mut usage, spent).await?;
 
             turns += 1;
             *sent += 1;
             self.record(run_id, *sent, *recorded, turn, &reply)?;
             *recorded = turn.messages.len();
             add_usage(&mut usage, &reply.usage);
-            *spent += reply.usage.input_tokens + reply.usage.output_tokens;
+            *spent += total_tokens(&reply.usage);
 
             if let Some(budget) = self.token_budget
                 && *spent > budget
@@ -297,6 +323,46 @@ impl<'a> Agent<'a> {
                     return Err(self.stage_error(format!("unexpected stop reason `{reason}`")));
                 }
             }
+        }
+    }
+
+    /// Send the turn, repeating it after a transient failure
+    ///
+    /// Nothing has run on a reply that never completed, so a repeat changes no state. Tokens a
+    /// failed attempt used are added to `usage` and `spent`
+    async fn send_with_retry(
+        &self,
+        turn: &Turn,
+        usage: &mut Usage,
+        spent: &mut u64,
+    ) -> Result<Reply> {
+        let mut attempt = 0;
+
+        loop {
+            let error = match self.provider.send(turn).await {
+                Ok(reply) => return Ok(reply),
+                Err(error) => error,
+            };
+            let partial = error.partial_usage();
+
+            add_usage(usage, &partial);
+            *spent += total_tokens(&partial);
+
+            let Some(delay) = self
+                .retry_delays
+                .get(attempt)
+                .filter(|_| error.is_transient())
+            else {
+                return Err(error.into_cause());
+            };
+
+            eprintln!(
+                "note: the model request failed ({}); retrying in {}s",
+                error,
+                delay.as_secs()
+            );
+            tokio::time::sleep(*delay).await;
+            attempt += 1;
         }
     }
 
@@ -429,6 +495,54 @@ fn final_text(content: &[Value]) -> String {
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
         .collect()
+}
+
+/// Tokens a request counts against the budget: cache reads are a tenth of a token each, the
+/// price ratio, so a long conversation that re-reads its cached history each turn is not
+/// charged the full history every time
+const fn total_tokens(usage: &Usage) -> u64 {
+    usage.input_tokens
+        + usage.output_tokens
+        + usage.cache_creation_input_tokens
+        + usage.cache_read_input_tokens / 10
+}
+
+/// Replace the content of older tool results with a short placeholder once they add up to
+/// [`TRIM_THRESHOLD_BYTES`]
+///
+/// Only the content changes, so every `tool_use` keeps its `tool_result`. The last
+/// [`KEEP_RECENT_MESSAGES`] messages stay whole
+fn trim_old_tool_results(messages: &mut [Value]) {
+    let end = messages.len().saturating_sub(KEEP_RECENT_MESSAGES);
+    let mut targets: Vec<(usize, usize)> = Vec::new();
+    let mut bytes = 0;
+
+    for (m, message) in messages[..end].iter().enumerate() {
+        let Some(blocks) = message["content"].as_array() else {
+            continue;
+        };
+
+        for (b, block) in blocks.iter().enumerate() {
+            if block["type"] != "tool_result" || block["content"] == json!(TRIMMED) {
+                continue;
+            }
+
+            let size = block["content"].to_string().len();
+
+            if size >= MIN_TRIM_BYTES {
+                bytes += size;
+                targets.push((m, b));
+            }
+        }
+    }
+
+    if bytes < TRIM_THRESHOLD_BYTES {
+        return;
+    }
+
+    for (m, b) in targets {
+        messages[m]["content"][b]["content"] = json!(TRIMMED);
+    }
 }
 
 const fn add_usage(total: &mut Usage, more: &Usage) {
@@ -662,6 +776,133 @@ mod tests {
             .as_array()
             .unwrap()
             .clone()
+    }
+
+    fn quick(agent: Agent<'_>) -> Agent<'_> {
+        Agent {
+            retry_delays: vec![std::time::Duration::ZERO; 3],
+            ..agent
+        }
+    }
+
+    fn transient(input_tokens: u64) -> Error {
+        Error::Partial {
+            cause: Box::new(Error::Api {
+                status: 529,
+                message: "overloaded".to_owned(),
+            }),
+            usage: Usage {
+                input_tokens,
+                ..Usage::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_failure_is_retried_and_its_usage_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider =
+            ScriptedProvider::from_results(vec![Err(transient(7)), Ok(Reply::text("ok"))]);
+        let agent = quick(agent(&provider, Vec::new(), dir.path()).unwrap());
+
+        let outcome = agent.run("go").await.unwrap();
+
+        assert_eq!(outcome.text, "ok");
+        assert_eq!(outcome.usage.input_tokens, 7);
+        assert_eq!(provider.turns().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_stop_after_three_and_return_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::from_results(vec![
+            Err(transient(0)),
+            Err(transient(0)),
+            Err(transient(0)),
+            Err(transient(0)),
+            Ok(Reply::text("never")),
+        ]);
+        let agent = quick(agent(&provider, Vec::new(), dir.path()).unwrap());
+
+        let err = agent.run("go").await.unwrap_err();
+
+        assert!(matches!(err, Error::Api { status: 529, .. }));
+        assert_eq!(provider.turns().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn client_errors_are_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::from_results(vec![
+            Err(Error::Api {
+                status: 400,
+                message: "bad".to_owned(),
+            }),
+            Ok(Reply::text("never")),
+        ]);
+        let agent = quick(agent(&provider, Vec::new(), dir.path()).unwrap());
+
+        let err = agent.run("go").await.unwrap_err();
+
+        assert!(matches!(err, Error::Api { status: 400, .. }));
+        assert_eq!(provider.turns().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_counts_cache_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = Reply::text("x");
+
+        reply.usage = Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_input_tokens: 50,
+            cache_creation_input_tokens: 50,
+        };
+        let provider = ScriptedProvider::new(vec![reply]);
+        let agent = agent(&provider, Vec::new(), dir.path())
+            .unwrap()
+            .with_token_budget(50);
+
+        let err = agent.run("go").await.unwrap_err();
+
+        assert!(matches!(err, Error::BudgetExceeded { spent: 57, .. }));
+    }
+
+    #[test]
+    fn old_tool_results_are_trimmed_but_stay_paired() {
+        let big = "x".repeat(120_000);
+        let mut messages = Vec::new();
+
+        for i in 0..10 {
+            messages.push(json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": format!("t{i}"), "name": "read", "input": {} }
+            ]}));
+            messages.push(json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": format!("t{i}"), "content": big }
+            ]}));
+        }
+
+        super::trim_old_tool_results(&mut messages);
+
+        assert_eq!(
+            messages[1]["content"][0]["content"],
+            "[earlier tool output trimmed]"
+        );
+        assert_eq!(messages[1]["content"][0]["tool_use_id"], "t0");
+        assert_eq!(messages[19]["content"][0]["content"], big);
+
+        // Small histories are left alone
+        let mut small = vec![
+            json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "s", "content": "y".repeat(1000) }
+            ]});
+            30
+        ];
+
+        super::trim_old_tool_results(&mut small);
+
+        assert_eq!(small[0]["content"][0]["content"], "y".repeat(1000).as_str());
     }
 
     #[tokio::test]

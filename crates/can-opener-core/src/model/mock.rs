@@ -63,7 +63,7 @@ impl Reply {
 /// Replays canned replies in order and records every turn it receives
 #[derive(Debug)]
 pub struct ScriptedProvider {
-    replies: Mutex<VecDeque<Reply>>,
+    replies: Mutex<VecDeque<Result<Reply>>>,
     turns: Mutex<Vec<Turn>>,
 }
 
@@ -71,8 +71,14 @@ impl ScriptedProvider {
     /// Script the replies, returned one per `send`
     #[must_use]
     pub fn new(replies: Vec<Reply>) -> Self {
+        Self::from_results(replies.into_iter().map(Ok).collect())
+    }
+
+    /// Script replies and errors, returned one per `send`
+    #[must_use]
+    pub fn from_results(results: Vec<Result<Reply>>) -> Self {
         Self {
-            replies: Mutex::new(replies.into()),
+            replies: Mutex::new(results.into()),
             turns: Mutex::new(Vec::new()),
         }
     }
@@ -100,7 +106,7 @@ impl Provider for ScriptedProvider {
             .lock()
             .expect("replies lock poisoned")
             .pop_front()
-            .ok_or_else(|| Error::Config("script exhausted".to_owned()))
+            .unwrap_or_else(|| Err(Error::Config("script exhausted".to_owned())))
     }
 
     fn id(&self) -> String {

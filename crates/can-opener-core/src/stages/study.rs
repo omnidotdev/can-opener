@@ -32,6 +32,9 @@ const MAX_NO_ACCEPTANCE_PERCENT: usize = 20;
 
 const STACK_SECTION: &str = "05-stack.md";
 
+/// Tokens (input, output, and cache) the Study agent may use in one stage run
+pub const STUDY_TOKEN_BUDGET: u64 = 8_000_000;
+
 const SYSTEM_PROMPT: &str = include_str!("prompts/study_repo.md");
 
 const WEB_SYSTEM_PROMPT: &str = include_str!("prompts/study_web.md");
@@ -92,7 +95,8 @@ pub async fn run_repo(run: &mut Run, provider: &dyn Provider) -> Result<StudyOut
         repo_tools::repo_tools(source, raw_spec.clone()),
         Effort::High,
         run.transcripts_dir()?,
-    )?;
+    )?
+    .with_token_budget(STUDY_TOKEN_BUDGET);
     let outcome = agent.run(TASK).await?;
 
     finish(run, &raw_spec, &table, outcome.usage)
@@ -296,7 +300,8 @@ async fn study_web(
         tools,
         Effort::High,
         run.transcripts_dir()?,
-    )?;
+    )?
+    .with_token_budget(STUDY_TOKEN_BUDGET);
     let outcome = agent
         .run(&format!(
             "Study the original web app starting at {start} and write every spec section."

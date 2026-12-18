@@ -198,9 +198,10 @@ async fn stream_error_event_is_an_api_error() {
 
     let err = client.send(&turn()).await.unwrap_err();
 
+    assert!(err.is_transient());
     assert!(
-        matches!(err, Error::Api { status: 529, ref message } if message == "Overloaded"),
-        "{err:?}"
+        matches!(err.into_cause(), Error::Api { status: 529, ref message } if message == "Overloaded"),
+        "stream error"
     );
 }
 
@@ -210,7 +211,51 @@ async fn truncated_stream_is_an_error() {
 
     let err = client.send(&turn()).await.unwrap_err();
 
-    assert!(matches!(err, Error::Api { status: 0, .. }), "{err:?}");
+    assert!(err.is_transient());
+    assert!(
+        matches!(err.into_cause(), Error::Api { status: 0, .. }),
+        "truncated"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_stream_times_out_as_a_transient_error() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; 65536];
+
+        // Read the request, send the headers and one event, then say nothing
+        let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+        let event = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+
+        socket
+            .write_all(format!("{head}{:x}\r\n{event}\r\n", event.len()).as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let config = ModelConfig {
+        base_url: format!("http://{addr}"),
+        ..ModelConfig::default()
+    };
+    let client = MessagesClient::new(&config, api_key())
+        .unwrap()
+        .with_idle_timeout(Duration::from_millis(200));
+
+    let err = client.send(&turn()).await.unwrap_err();
+
+    assert!(err.is_transient());
+    assert!(
+        matches!(err.into_cause(), Error::Api { status: 0, ref message } if message.contains("no data")),
+        "idle"
+    );
 }
 
 #[tokio::test]
@@ -254,9 +299,10 @@ async fn overload_gives_up_after_three_retries() {
 
     let err = client.send(&turn()).await.unwrap_err();
 
+    assert!(err.is_transient());
     assert!(
-        matches!(err, Error::Api { status: 529, ref message } if message == "Overloaded"),
-        "{err:?}"
+        matches!(err.into_cause(), Error::Api { status: 529, ref message } if message == "Overloaded"),
+        "stream error"
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }

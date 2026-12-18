@@ -39,7 +39,9 @@ pub enum Error {
         message: String,
     },
     /// The token budget of a stage was spent
-    #[error("token budget of {budget} input and output tokens exceeded ({spent} used)")]
+    #[error(
+        "token budget of {budget} tokens exceeded ({spent} used). Run `can-opener resume` to run the stage again with a fresh budget"
+    )]
     BudgetExceeded {
         /// Tokens the stage may use
         budget: u64,
@@ -82,6 +84,14 @@ pub enum Error {
         /// One line per failed check, with counts and no excerpts
         failures: Vec<String>,
     },
+    /// A reply broke off after it began; carries the tokens the failed attempt already used
+    #[error("{cause}")]
+    Partial {
+        /// What went wrong
+        cause: Box<Self>,
+        /// Usage the broken reply reported before it ended
+        usage: crate::model::Usage,
+    },
     /// Filesystem or process I/O failed
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -93,12 +103,86 @@ pub enum Error {
     Http(#[from] reqwest::Error),
 }
 
+impl Error {
+    /// Whether repeating the same request may succeed: a dropped or idle stream, a timeout, a
+    /// 5xx, or 408, 409, and 429; any other 4xx is final
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Partial { cause, .. } => cause.is_transient(),
+            // Status 0 marks a stream that ended early or went idle
+            Self::Api { status, .. } => {
+                matches!(status, 0 | 408 | 409 | 429) || (500..=599).contains(status)
+            }
+            Self::Http(error) => {
+                error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode()
+            }
+            _ => false,
+        }
+    }
+
+    /// Usage a failed attempt reported before it broke off
+    #[must_use]
+    pub fn partial_usage(&self) -> crate::model::Usage {
+        match self {
+            Self::Partial { usage, .. } => *usage,
+            _ => crate::model::Usage::default(),
+        }
+    }
+
+    /// The error without its usage wrapper
+    #[must_use]
+    pub fn into_cause(self) -> Self {
+        match self {
+            Self::Partial { cause, .. } => cause.into_cause(),
+            other => other,
+        }
+    }
+}
+
 /// Core result type
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
     use super::Error;
+    use crate::model::Usage;
+
+    fn api(status: u16) -> Error {
+        Error::Api {
+            status,
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn transient_errors_are_the_retryable_ones() {
+        for status in [0, 408, 409, 429, 500, 503, 529] {
+            assert!(api(status).is_transient(), "{status}");
+        }
+
+        for status in [400, 401, 403, 404, 422] {
+            assert!(!api(status).is_transient(), "{status}");
+        }
+
+        assert!(!Error::TermsNotAccepted.is_transient());
+    }
+
+    #[test]
+    fn partial_carries_usage_and_unwraps() {
+        let usage = Usage {
+            input_tokens: 5,
+            ..Usage::default()
+        };
+        let error = Error::Partial {
+            cause: Box::new(api(0)),
+            usage,
+        };
+
+        assert!(error.is_transient());
+        assert_eq!(error.partial_usage(), usage);
+        assert!(matches!(error.into_cause(), Error::Api { status: 0, .. }));
+    }
 
     #[test]
     fn terms_not_accepted_mentions_accept_command() {

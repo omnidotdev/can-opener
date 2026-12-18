@@ -17,6 +17,8 @@ const MAX_TOKENS: u32 = 64_000;
 pub(super) const MAX_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 pub(super) const TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Longest the stream may stay silent before the attempt counts as dropped
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const OVERLOADED_STATUS: u16 = 529;
 // An error body is read only far enough to find its message
@@ -32,6 +34,7 @@ pub struct MessagesClient {
     fallbacks: bool,
     headers: HeaderMap,
     backoff: Duration,
+    idle_timeout: Duration,
 }
 
 impl MessagesClient {
@@ -74,6 +77,7 @@ impl MessagesClient {
             fallbacks,
             headers,
             backoff: Duration::from_secs(1),
+            idle_timeout: IDLE_TIMEOUT,
         })
     }
 
@@ -82,6 +86,13 @@ impl MessagesClient {
     #[must_use]
     pub const fn with_backoff(mut self, backoff: Duration) -> Self {
         self.backoff = backoff;
+        self
+    }
+
+    /// Set how long the stream may go without a chunk before it counts as dropped (default 120 s)
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
         self
     }
 
@@ -251,12 +262,50 @@ pub(super) async fn read_capped(response: reqwest::Response) -> String {
 impl Provider for MessagesClient {
     async fn send(&self, turn: &Turn) -> Result<Reply> {
         let response = self.post(&self.body(turn)).await?;
-        let mut stream = response.bytes_stream();
-        let mut parser = SseParser::default();
         let mut state = StreamState::default();
 
-        while let Some(chunk) = stream.next().await {
-            for event in parser.feed(&chunk?)? {
+        // A failure once the reply began carries the usage it reported, so the caller can count it
+        self.stream(response, &mut state)
+            .await
+            .map_err(|cause| Error::Partial {
+                cause: Box::new(cause),
+                usage: state.usage,
+            })?;
+
+        state.finish(&self.model)
+    }
+
+    fn id(&self) -> String {
+        let provider = match self.kind {
+            ProviderKind::Synapse => "synapse",
+            ProviderKind::Anthropic | ProviderKind::OpenaiCompatible => "anthropic",
+        };
+
+        format!("{provider}:{}", self.model)
+    }
+}
+
+impl MessagesClient {
+    async fn stream(&self, response: reqwest::Response, state: &mut StreamState) -> Result<()> {
+        let mut stream = response.bytes_stream();
+        let mut parser = SseParser::default();
+
+        loop {
+            let chunk = match tokio::time::timeout(self.idle_timeout, stream.next()).await {
+                Ok(Some(chunk)) => chunk?,
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(Error::Api {
+                        status: 0,
+                        message: format!(
+                            "no data from the model for {} seconds",
+                            self.idle_timeout.as_secs()
+                        ),
+                    });
+                }
+            };
+
+            for event in parser.feed(&chunk)? {
                 state.handle(&event)?;
             }
         }
@@ -270,16 +319,7 @@ impl Provider for MessagesClient {
             }
         }
 
-        state.finish(&self.model)
-    }
-
-    fn id(&self) -> String {
-        let provider = match self.kind {
-            ProviderKind::Synapse => "synapse",
-            ProviderKind::Anthropic | ProviderKind::OpenaiCompatible => "anthropic",
-        };
-
-        format!("{provider}:{}", self.model)
+        Ok(())
     }
 }
 
@@ -481,14 +521,14 @@ impl StreamState {
                 merge_usage(&mut self.usage, &data["usage"]);
             }
             "message_stop" => self.complete = true,
-            // A mid-stream error event is deliberately not retried: the reply has already begun
-            // and a repeat could bill the request twice
+            // The agent loop retries a reply that broke off, since nothing has run on it yet
             "error" => {
                 let error = &data["error"];
-                let status = if error["type"] == "overloaded_error" {
-                    OVERLOADED_STATUS
-                } else {
-                    0
+                let status = match error["type"].as_str() {
+                    Some("overloaded_error") => OVERLOADED_STATUS,
+                    Some("api_error") => 500,
+                    Some("rate_limit_error") => 429,
+                    _ => 400,
                 };
                 let message = error["message"]
                     .as_str()

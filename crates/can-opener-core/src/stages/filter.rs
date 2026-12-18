@@ -23,6 +23,9 @@ use crate::target::Target;
 use crate::util::write_json_atomic;
 use crate::{Error, Result};
 
+/// Tokens (input, output, and cache) the Filter agent may use across its rounds
+pub const FILTER_TOKEN_BUDGET: u64 = 4_000_000;
+
 const SYSTEM_PROMPT: &str = include_str!("prompts/filter.md");
 
 const TASK: &str =
@@ -306,7 +309,8 @@ async fn run_inner(
         tools,
         Effort::High,
         run.transcripts_dir()?,
-    )?;
+    )?
+    .with_token_budget(FILTER_TOKEN_BUDGET);
     let mut conversation = agent.conversation();
     let mut usage = agent.continue_with(&mut conversation, TASK).await?.usage;
     let mut rounds = 0;
