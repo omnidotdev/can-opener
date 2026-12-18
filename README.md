@@ -3,11 +3,11 @@
 
   <h1 align="center">can-opener</h1>
 
-[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/armory/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
+[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/products/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
 
 </div>
 
-**can-opener** is a command-line tool that converts closed-source projects into FOSS-ready repositories. Pop the lid on closed source.
+**can-opener** is a command-line tool that rebuilds a tool you use (a source repo or a logged-out web app) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
 
 ## Installation
 

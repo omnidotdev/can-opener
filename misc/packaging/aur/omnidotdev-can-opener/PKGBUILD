@@ -2,7 +2,7 @@
 pkgname=omnidotdev-can-opener
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Pop the lid on closed source"
+pkgdesc="Rebuild the tools you use as software you own"
 arch=('x86_64')
 url="https://can-opener.omni.dev"
 license=('Apache-2.0')

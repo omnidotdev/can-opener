@@ -120,7 +120,7 @@ jobs:
           mkdir -p Formula
           cat > Formula/can-opener.rb <<'FORMULAEOF'
           class CanOpener < Formula
-            desc "Pop the lid on closed source"
+            desc "Rebuild the tools you use as software you own"
             homepage "https://can-opener.omni.dev"
             version "${VERSION}"
             license "Apache-2.0"
@@ -236,3 +236,40 @@ jobs:
           publish_aur "omnidotdev-can-opener-bin"
 
           rm -f ~/.ssh/aur
+
+  crates:
+    name: Publish to crates.io 📦
+    needs: [release, publish]
+    if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
+    timeout-minutes: 30
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish can-opener-core, then can-opener
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+
+          # Skip a crate whose version is already on crates.io, so a re-run is safe
+          published() {
+            curl -fsS -A "omnidotdev-release" "https://crates.io/api/v1/crates/$1/$VERSION" > /dev/null 2>&1
+          }
+
+          if ! published can-opener-core; then
+            cargo publish -p can-opener-core --locked
+          fi
+
+          # The CLI retries while the crates.io index catches up with the core crate
+          if ! published can-opener; then
+            for attempt in 1 2 3 4 5 6; do
+              if cargo publish -p can-opener --locked; then exit 0; fi
+              echo "waiting for the crates.io index (attempt $attempt)..."
+              sleep 20
+            done
+            echo "failed to publish can-opener ${VERSION}" >&2
+            exit 1
+          fi
