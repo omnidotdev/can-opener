@@ -43,13 +43,15 @@ jobs:
     runs-on: omni-private
     timeout-minutes: 240
     env:
+      # Synapse is used when its key is set, otherwise the Anthropic API
+      SYNAPSE_API_KEY: ${{ secrets.SYNAPSE_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       WORK: ${{ github.workspace }}/work
     steps:
-      - name: Require the model key
+      - name: Require a model key
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "ANTHROPIC_API_KEY is not set for this repository" >&2
+          if [ -z "$SYNAPSE_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "Set SYNAPSE_API_KEY (or ANTHROPIC_API_KEY) for this repository" >&2
             exit 1
           fi
       - uses: actions/checkout@v4
