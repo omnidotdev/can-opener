@@ -36,9 +36,24 @@ pub struct AppManifest {
     /// Path whose JSON response has a numeric `count` field, used when there is no `count_cmd`
     #[serde(default)]
     pub count_path: Option<String>,
+    /// Seconds the app gets to answer `health_path` after it starts; 120 when unset, at most 600
+    #[serde(default)]
+    pub health_timeout_secs: Option<u64>,
 }
 
+/// Seconds the app gets to become healthy when the manifest does not say
+pub const DEFAULT_HEALTH_SECS: u64 = 120;
+
+/// Most seconds the manifest may ask for
+pub const MAX_HEALTH_SECS: u64 = 600;
+
 impl AppManifest {
+    /// Seconds the app gets to answer its health path
+    #[must_use]
+    pub fn health_secs(&self) -> u64 {
+        self.health_timeout_secs.unwrap_or(DEFAULT_HEALTH_SECS)
+    }
+
     /// Read and validate the manifest of a build folder
     ///
     /// Returns `Ok(None)` when there is no manifest
@@ -85,6 +100,15 @@ impl AppManifest {
         }
 
         url_path("health_path", &self.health_path)?;
+
+        if self
+            .health_timeout_secs
+            .is_some_and(|secs| !(1..=MAX_HEALTH_SECS).contains(&secs))
+        {
+            return Err(format!(
+                "health_timeout_secs must be between 1 and {MAX_HEALTH_SECS}"
+            ));
+        }
 
         for (name, value) in [
             ("importer_cmd", &self.importer_cmd),

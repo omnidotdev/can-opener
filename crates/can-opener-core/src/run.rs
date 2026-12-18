@@ -154,6 +154,10 @@ pub struct RunOptions {
     /// applies when unset
     #[serde(default)]
     pub max_build_tokens: Option<u64>,
+    /// Most requests and navigations Verify sends to the original site in one run; a default
+    /// applies when unset
+    #[serde(default)]
+    pub max_original_requests: Option<u32>,
 }
 
 /// Optional behavior changes applied to the rebuild
@@ -506,6 +510,7 @@ mod tests {
             allowed_names: Vec::new(),
             allow_partial_leak_corpus: false,
             max_build_tokens: None,
+            max_original_requests: None,
         }
     }
 

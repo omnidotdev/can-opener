@@ -38,6 +38,14 @@ pub enum Error {
         /// Error message from the API
         message: String,
     },
+    /// The token budget of a stage was spent
+    #[error("token budget of {budget} input and output tokens exceeded ({spent} used)")]
+    BudgetExceeded {
+        /// Tokens the stage may use
+        budget: u64,
+        /// Tokens used so far
+        spent: u64,
+    },
     /// The build sandbox failed
     #[error("sandbox: {0}")]
     Sandbox(String),

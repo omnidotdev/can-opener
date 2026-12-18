@@ -4,9 +4,10 @@
 //! model wrote. The sandbox pauses its builder between commands (so the host can read the build
 //! folder safely), which freezes a server, and its network is internal, so no port can be
 //! published to the host. So the app lives for the length of one `exec`: a generated shell script
-//! starts it in the background, waits for its health path, sends every request with `curl`
-//! against `127.0.0.1` inside the container, checks the status and keys there, and stops the app
-//! before the command ends. Only small facts come back (status, which keys were missing, a short
+//! starts it in the background, waits for its health path, sends every request against
+//! `127.0.0.1` inside the container, checks the status and keys there, and stops the app before
+//! the command ends. Requests go out through whichever HTTP client the image has, tried in this
+//! order: `curl`, `bun`, `node`, `python3`, `wget` (GET only). Only small facts come back (status, which keys were missing, a short
 //! snippet of a failing response, the tail of the app's log)
 
 use std::fmt::Write as _;
@@ -21,10 +22,19 @@ use crate::Result;
 use crate::sandbox::ExecResult;
 use crate::stages::build::BuildSandbox;
 use crate::stages::build::manifest::AppManifest;
-use crate::stages::build::tools::RUN_TIMEOUT;
+use crate::stages::scenario::is_bodyless;
 
-/// Seconds the app gets to answer its health path
-const HEALTH_SECS: u64 = 60;
+/// Longest `exec` a run may ask for, in seconds
+const MAX_EXEC_SECS: u64 = 30 * 60;
+
+/// Longest the stack's tests may run
+const TEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Seconds the importer may run, shorter than the `exec` it runs in
+const IMPORTER_SECS: u64 = 10 * 60;
+
+/// Seconds the count command may run
+const COUNT_SECS: u64 = 60;
 
 /// Largest script one `exec` carries, in bytes (a single argument may hold about 128 KB)
 const MAX_SCRIPT: usize = 90_000;
@@ -62,6 +72,8 @@ pub struct HostResponse {
     pub missing_keys: Vec<String>,
     /// The start of the body, kept only for a response that failed its step
     pub snippet: String,
+    /// The image's HTTP client cannot send this request, so it was not sent
+    pub unsupported: bool,
 }
 
 /// How a run of the app went
@@ -71,8 +83,11 @@ pub enum HostState {
     Ran,
     /// The app did not answer its health path in time, or exited
     Down,
-    /// The image has no `curl`, so nothing could be checked
+    /// The image has no HTTP client (`curl`, `bun`, `node`, `python3`, or `wget`), so nothing
+    /// could be checked
     NoCurl,
+    /// Something already answered on the app's port before the app started
+    PortBusy,
 }
 
 /// The result of running groups of requests against the app
@@ -177,7 +192,7 @@ impl RebuildHost for SandboxHost {
         for chunk in chunks(manifest, groups) {
             let requests: usize = chunk.iter().map(Vec::len).sum();
             let script = http_script(manifest, &chunk);
-            let secs = (HEALTH_SECS + REQUEST_SECS * requests as u64).min(RUN_TIMEOUT.as_secs());
+            let secs = (manifest.health_secs() + REQUEST_SECS * requests as u64).min(MAX_EXEC_SECS);
             let out = self
                 .sandbox
                 .exec(&script, Duration::from_secs(secs))
@@ -211,16 +226,19 @@ impl RebuildHost for SandboxHost {
         manifest: &AppManifest,
         plan: &ImporterPlan,
     ) -> Result<ImporterRun> {
+        // The importer and the count have timeouts of their own inside the script, shorter than
+        // the exec, so a hung importer is reported as one and not as a dead sandbox
+        let secs = manifest.health_secs() + IMPORTER_SECS + COUNT_SECS + REQUEST_SECS + 60;
         let out = self
             .sandbox
-            .exec(&importer_script(manifest, plan), RUN_TIMEOUT)
+            .exec(&importer_script(manifest, plan), Duration::from_secs(secs))
             .await?;
 
         Ok(parse_importer(&out.stdout))
     }
 
     async fn run_tests(&self, command: &str) -> Result<ExecResult> {
-        self.sandbox.exec(command, RUN_TIMEOUT).await
+        self.sandbox.exec(command, TEST_TIMEOUT).await
     }
 }
 
@@ -263,28 +281,130 @@ fn decode(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Shell that picks an HTTP client and defines `fetch_req METHOD URL BODYFILE SECONDS`, which
+/// prints the status code and writes the body to `/tmp/co-res`; redirects are never followed.
+/// `curl` gets `-g` so a path with `[` or `{` is not taken for a glob
+const FETCH_CURL: &str = r#"fetch_req() {
+if [ -n "$3" ]; then
+curl -g -s -m "$4" -X "$1" -o /tmp/co-res -w '%{http_code}' -H 'content-type: application/json' --data-binary @"$3" "$2"
+else
+curl -g -s -m "$4" -X "$1" -o /tmp/co-res -w '%{http_code}' "$2"
+fi
+}
+"#;
+
+/// The JavaScript both `bun -e` and `node -e` run: one request, no redirect, status on stdout
+const FETCH_JS: &str = r#"const fs = require("fs");
+const o = { method: process.env.CO_M, redirect: "manual", signal: AbortSignal.timeout(Number(process.env.CO_T) * 1000) };
+if (process.env.CO_B) { o.body = fs.readFileSync(process.env.CO_B); o.headers = { "content-type": "application/json" }; }
+fetch(process.env.CO_U, o).then(async (r) => { fs.writeFileSync("/tmp/co-res", Buffer.from(await r.arrayBuffer())); process.stdout.write(String(r.status)); }).catch(() => process.stdout.write("000"));"#;
+
+/// `python3 -c`: one request, no redirect (the 3xx surfaces as an HTTP error), status on stdout
+const FETCH_PY: &str = r#"import os, sys, urllib.request, urllib.error
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+opener = urllib.request.build_opener(NoRedirect)
+data = None
+headers = {}
+if os.environ.get("CO_B"):
+    data = open(os.environ["CO_B"], "rb").read()
+    headers["content-type"] = "application/json"
+request = urllib.request.Request(os.environ["CO_U"], data=data, method=os.environ["CO_M"], headers=headers)
+try:
+    response = opener.open(request, timeout=float(os.environ["CO_T"]))
+    code, body = response.status, response.read()
+except urllib.error.HTTPError as error:
+    code, body = error.code, error.read()
+except Exception:
+    print("000")
+    sys.exit(0)
+open("/tmp/co-res", "wb").write(body)
+print(code)"#;
+
+/// `wget` sends GET only, so any other method is reported as `NOSUPPORT`
+const FETCH_WGET: &str = r#"fetch_req() {
+if [ "$1" != GET ]; then echo NOSUPPORT; return 0; fi
+wget -q -T "$4" --max-redirect=0 --content-on-error -S -O /tmp/co-res "$2" 2>/tmp/co-wget.err
+c=$(grep -o 'HTTP/[0-9.]* [0-9][0-9][0-9]' /tmp/co-wget.err | tail -n 1 | cut -d' ' -f2)
+echo "${c:-000}"
+}
+"#;
+
+/// Shell that stops everything the app started, and the small helpers the scripts share
+const HELPERS: &str = r#"co_cleanup() {
+for d in /proc/[0-9]*; do
+if tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx 'CO_APP_RUN=1'; then kill -9 "${d#/proc/}" 2>/dev/null; fi
+done
+}
+trap co_cleanup EXIT
+co_req() {
+code=$(fetch_req "$@" 2>/dev/null) || true
+case "$code" in [0-9][0-9][0-9]|NOSUPPORT) ;; *) code=000;; esac
+}
+co_timeout() {
+if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi
+}
+"#;
+
+fn env_fetch(runtime: &str) -> String {
+    format!(
+        "fetch_req() {{\nCO_M=\"$1\" CO_U=\"$2\" CO_B=\"$3\" CO_T=\"$4\" {runtime} -e {} 2>/dev/null\n}}\n",
+        quote(FETCH_JS)
+    )
+}
+
+/// The shell that probes for an HTTP client and defines `fetch_req`
+fn fetch_probe() -> String {
+    let python = format!(
+        "fetch_req() {{\nCO_M=\"$1\" CO_U=\"$2\" CO_B=\"$3\" CO_T=\"$4\" python3 -c {} 2>/dev/null\n}}\n",
+        quote(FETCH_PY)
+    );
+
+    format!(
+        "if command -v curl >/dev/null 2>&1; then\n{FETCH_CURL}\
+         elif command -v bun >/dev/null 2>&1; then\n{bun}\
+         elif command -v node >/dev/null 2>&1 && node -e 'process.exit(typeof fetch === \"function\" ? 0 : 1)' >/dev/null 2>&1; then\n{node}\
+         elif command -v python3 >/dev/null 2>&1; then\n{python}\
+         elif command -v wget >/dev/null 2>&1; then\n{FETCH_WGET}\
+         else echo '@@NOCURL'; exit 0; fi\n",
+        bun = env_fetch("bun"),
+        node = env_fetch("node"),
+    )
+}
+
 /// Everything up to the point where the app answers its health path (or the script has printed
-/// `@@DOWN`). Opens an `if` that [`epilogue`] closes
+/// `@@DOWN` or `@@BUSY`). Opens an `if` that [`epilogue`] closes
+///
+/// The app starts with no stdin, after a check that nothing else answers on its port, and a
+/// `trap` stops whatever it started however the script ends
 fn prelude(manifest: &AppManifest) -> String {
     let base = format!("http://127.0.0.1:{}", manifest.port);
     let mut script = String::new();
 
+    script.push_str("cd /work || exit 0\n");
+    script.push_str(&fetch_probe());
+    script.push_str(HELPERS);
+
     let _ = write!(
         script,
-        "cd /work || exit 0\n\
-         if ! command -v curl >/dev/null 2>&1; then echo '@@NOCURL'; exit 0; fi\n\
+        "co_req GET {root} '' 1\n\
+         if [ \"$code\" != 000 ]; then echo '@@BUSY'; exit 0; fi\n\
          printf '%s' {start} | base64 -d > /tmp/co-start.sh\n\
-         CO_APP_RUN=1 sh /tmp/co-start.sh > /tmp/co-app.log 2>&1 &\n\
+         CO_APP_RUN=1 sh /tmp/co-start.sh </dev/null > /tmp/co-app.log 2>&1 &\n\
          APP=$!\n\
          up=0; n=0\n\
-         while [ \"$n\" -lt {HEALTH_SECS} ]; do\n\
-         if curl -s -f -m 3 -o /dev/null {health}; then up=1; break; fi\n\
+         while [ \"$n\" -lt {secs} ]; do\n\
+         co_req GET {health} '' 3\n\
+         case \"$code\" in 2*|3*) up=1; break;; esac\n\
          if ! kill -0 \"$APP\" 2>/dev/null; then break; fi\n\
          sleep 1; n=$((n+1))\n\
          done\n\
          if [ \"$up\" != 1 ]; then echo '@@DOWN'; else\n",
+        root = quote(&format!("{base}/")),
         start = quote(&b64(&manifest.start_cmd)),
         health = quote(&format!("{base}{}", manifest.health_path)),
+        secs = manifest.health_secs(),
     );
 
     script
@@ -292,10 +412,8 @@ fn prelude(manifest: &AppManifest) -> String {
 
 const fn epilogue() -> &'static str {
     "fi\n\
-     echo '@@LOG'; tail -c 3000 /tmp/co-app.log | base64 | tr -d '\\n'; echo\n\
-     for d in /proc/[0-9]*; do\n\
-     if tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null | grep -qx 'CO_APP_RUN=1'; then kill -9 \"${d#/proc/}\" 2>/dev/null; fi\n\
-     done\n\
+     echo '@@LOG'; tail -c 3000 /tmp/co-app.log 2>/dev/null | base64 | tr -d '\\n'; echo\n\
+     co_cleanup\n\
      echo '@@END'\n"
 }
 
@@ -308,23 +426,25 @@ pub(super) fn http_script(manifest: &AppManifest, groups: &[Vec<HostRequest>]) -
         for (r, request) in group.iter().enumerate() {
             let _ = writeln!(script, "rm -f /tmp/co-res /tmp/co-req");
 
-            let mut curl = format!(
-                "curl -s -m 30 -X {} -o /tmp/co-res -w '%{{http_code}}'",
-                quote(&request.method)
-            );
-
-            if let Some(body) = &request.body {
+            let body = request
+                .body
+                .as_ref()
+                .filter(|_| !is_bodyless(&request.method));
+            let body_file = body.map_or("", |body| {
                 let _ = writeln!(
                     script,
                     "printf '%s' {} | base64 -d > /tmp/co-req",
                     quote(&b64(&body.to_string()))
                 );
-                curl.push_str(" -H 'content-type: application/json' --data-binary @/tmp/co-req");
-            }
+
+                "/tmp/co-req"
+            });
 
             let _ = writeln!(
                 script,
-                "code=$({curl} {}) || code=000",
+                "co_req {} {} '{body_file}' 30\n\
+                 if [ \"$code\" = NOSUPPORT ]; then echo \"@@U {g} {r}\"; else",
+                quote(&request.method),
                 quote(&format!("{base}{}", request.path))
             );
             script.push_str("flags=''\n");
@@ -343,7 +463,8 @@ pub(super) fn http_script(manifest: &AppManifest, groups: &[Vec<HostRequest>]) -
                  ok=1; [ \"$code\" = {status} ] || ok=0\n\
                  case \"$flags\" in *0*) ok=0;; esac\n\
                  if [ \"$ok\" = 0 ]; then snip=$(head -c {SNIPPET_BYTES} /tmp/co-res 2>/dev/null | base64 | tr -d '\\n'); fi\n\
-                 echo \"@@R {g} {r} $code ${{flags:--}} $snip\"\n",
+                 echo \"@@R {g} {r} $code ${{flags:--}} $snip\"\n\
+                 fi\n",
                 status = request.expect_status,
             );
         }
@@ -370,6 +491,23 @@ pub(super) fn parse_http(stdout: &str, groups: &[Vec<HostRequest>]) -> HttpRun {
             run.state = HostState::NoCurl;
         } else if line == "@@DOWN" {
             run.state = HostState::Down;
+        } else if line == "@@BUSY" {
+            run.state = HostState::PortBusy;
+        } else if let Some(rest) = line.strip_prefix("@@U ") {
+            let mut parts = rest.split_whitespace();
+
+            if let (Some(g), Some(r)) = (
+                parts.next().and_then(|v| v.parse::<usize>().ok()),
+                parts.next().and_then(|v| v.parse::<usize>().ok()),
+            ) && let Some(slot) = run.groups.get_mut(g).and_then(|group| group.get_mut(r))
+            {
+                *slot = Some(HostResponse {
+                    status: 0,
+                    missing_keys: Vec::new(),
+                    snippet: String::new(),
+                    unsupported: true,
+                });
+            }
         } else if line == "@@LOG" {
             run.log = lines.next().map(decode).unwrap_or_default();
         } else if let Some(rest) = line.strip_prefix("@@R ") {
@@ -398,6 +536,7 @@ pub(super) fn parse_http(stdout: &str, groups: &[Vec<HostRequest>]) -> HttpRun {
                 status: code,
                 missing_keys,
                 snippet,
+                unsupported: false,
             });
         }
     }
@@ -413,7 +552,7 @@ pub(super) fn importer_script(manifest: &AppManifest, plan: &ImporterPlan) -> St
     let _ = write!(
         script,
         "export SAMPLE_DIR=/sample\n\
-         sh -c \"$(printf '%s' {} | base64 -d)\" > /tmp/co-imp.out 2>&1\n\
+         co_timeout {IMPORTER_SECS} sh -c \"$(printf '%s' {} | base64 -d)\" > /tmp/co-imp.out 2>&1\n\
          echo \"@@IMP $? $(tail -c {OUT_BYTES} /tmp/co-imp.out | base64 | tr -d '\\n')\"\n",
         quote(&b64(&plan.importer_cmd)),
     );
@@ -421,7 +560,7 @@ pub(super) fn importer_script(manifest: &AppManifest, plan: &ImporterPlan) -> St
     if let Some(count) = &plan.count_cmd {
         let _ = write!(
             script,
-            "sh -c \"$(printf '%s' {} | base64 -d)\" > /tmp/co-cnt.out 2>&1\n\
+            "co_timeout {COUNT_SECS} sh -c \"$(printf '%s' {} | base64 -d)\" > /tmp/co-cnt.out 2>&1\n\
              echo \"@@CNT $? $(tail -c {OUT_BYTES} /tmp/co-cnt.out | base64 | tr -d '\\n')\"\n",
             quote(&b64(count)),
         );
@@ -430,8 +569,9 @@ pub(super) fn importer_script(manifest: &AppManifest, plan: &ImporterPlan) -> St
     if let Some(path) = &plan.count_path {
         let _ = write!(
             script,
-            "code=$(curl -s -m 30 -o /tmp/co-cnt.out -w '%{{http_code}}' {}) || code=000\n\
-             echo \"@@CPATH $code $(head -c {OUT_BYTES} /tmp/co-cnt.out 2>/dev/null | base64 | tr -d '\\n')\"\n",
+            "rm -f /tmp/co-res\n\
+             co_req GET {} '' 30\n\
+             echo \"@@CPATH $code $(head -c {OUT_BYTES} /tmp/co-res 2>/dev/null | base64 | tr -d '\\n')\"\n",
             quote(&format!("{base}{path}")),
         );
     }
@@ -459,6 +599,8 @@ pub(super) fn parse_importer(stdout: &str) -> ImporterRun {
             run.state = HostState::NoCurl;
         } else if line == "@@DOWN" {
             run.state = HostState::Down;
+        } else if line == "@@BUSY" {
+            run.state = HostState::PortBusy;
         } else if let Some(rest) = line.strip_prefix("@@IMP ") {
             let mut parts = rest.split_whitespace();
 
@@ -499,6 +641,7 @@ mod tests {
             importer_cmd: None,
             count_cmd: None,
             count_path: None,
+            health_timeout_secs: None,
         }
     }
 
@@ -537,6 +680,93 @@ mod tests {
         // The start command and the body travel encoded, never inside the script text
         assert!(!script.contains("node server.js"));
         assert!(!script.contains("it's"));
+    }
+
+    fn syntax_ok(script: &str) -> bool {
+        use std::io::Write as _;
+
+        let mut child = std::process::Command::new("sh")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+
+        child.wait().unwrap().success()
+    }
+
+    #[test]
+    fn scripts_are_valid_shell_and_tidy_up_after_themselves() {
+        let groups = [vec![
+            request("GET", "/a[0]/b{1}", &["id"]),
+            request("POST", "/items", &[]),
+        ]];
+        let script = http_script(&manifest(), &groups);
+
+        assert!(syntax_ok(&script), "{script}");
+        assert!(syntax_ok(&importer_script(
+            &manifest(),
+            &ImporterPlan {
+                importer_cmd: "x".to_owned(),
+                count_cmd: Some("y".to_owned()),
+                count_path: Some("/count".to_owned()),
+            }
+        )));
+        // The app gets no stdin, a trap stops it however the script ends, and a busy port is
+        // reported before anything starts
+        assert!(script.contains("</dev/null > /tmp/co-app.log"));
+        assert!(script.contains("trap co_cleanup EXIT"));
+        assert!(script.contains("@@BUSY"));
+        assert!(script.find("@@BUSY") < script.find("co-start.sh"));
+        // curl does not glob the path
+        assert!(script.contains("curl -g -s"));
+        assert!(script.contains("'http://127.0.0.1:3000/a[0]/b{1}'"));
+    }
+
+    #[test]
+    fn the_http_client_is_probed_in_order() {
+        let script = http_script(&manifest(), &[vec![request("GET", "/a", &[])]]);
+        let at = |needle: &str| script.find(needle).unwrap();
+
+        assert!(at("command -v curl") < at("command -v bun"));
+        assert!(at("command -v bun") < at("command -v node"));
+        assert!(at("command -v node") < at("command -v python3"));
+        assert!(at("command -v python3") < at("command -v wget"));
+        assert!(at("command -v wget") < at("@@NOCURL"));
+        assert!(script.contains("NOSUPPORT"));
+    }
+
+    #[test]
+    fn the_health_timeout_comes_from_the_manifest() {
+        let default = http_script(&manifest(), &[vec![request("GET", "/a", &[])]]);
+        let long = http_script(
+            &AppManifest {
+                health_timeout_secs: Some(300),
+                ..manifest()
+            },
+            &[vec![request("GET", "/a", &[])]],
+        );
+
+        assert!(default.contains("-lt 120 ]"));
+        assert!(long.contains("-lt 300 ]"));
+    }
+
+    #[test]
+    fn busy_ports_and_unsupported_methods_are_parsed() {
+        let groups = vec![vec![request("POST", "/a", &[])]];
+
+        assert_eq!(parse_http("@@BUSY", &groups).state, HostState::PortBusy);
+
+        let run = parse_http("@@U 0 0\n@@END", &groups);
+
+        assert!(run.groups[0][0].as_ref().unwrap().unsupported);
     }
 
     #[test]

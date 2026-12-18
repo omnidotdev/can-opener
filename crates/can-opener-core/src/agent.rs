@@ -229,9 +229,10 @@ impl<'a> Agent<'a> {
             if let Some(budget) = self.token_budget
                 && *spent > budget
             {
-                return Err(self.stage_error(format!(
-                    "token budget of {budget} input and output tokens exceeded ({spent} used)"
-                )));
+                return Err(Error::BudgetExceeded {
+                    budget,
+                    spent: *spent,
+                });
             }
 
             let Reply {

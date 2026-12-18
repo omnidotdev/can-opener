@@ -78,19 +78,29 @@ pub(super) struct Inputs<'a> {
     pub stack: &'a ResolvedStack,
     pub spec_dir: &'a Path,
     pub build: &'a Path,
+    /// Where the throwaway copy of the build is made, inside the run
+    pub work: &'a Path,
 }
 
 /// Check that a sample export fails fast when it cannot be used
 ///
 /// # Errors
 ///
-/// Returns [`Error::Stage`] when the sample is missing or holds links
+/// Returns [`Error::Stage`] when the sample is missing, a link, or neither a file nor a folder
 pub(super) fn check_sample(sample: &Path) -> Result<()> {
     let meta =
         std::fs::symlink_metadata(sample).map_err(|_| stage("the sample export does not exist"))?;
 
-    if meta.file_type().is_symlink() {
+    let kind = meta.file_type();
+
+    if kind.is_symlink() {
         return Err(stage("the sample export is a symlink, which is refused"));
+    }
+
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(stage(
+            "the sample export must be a regular file or a folder, not a device or a pipe",
+        ));
     }
 
     Ok(())
@@ -133,6 +143,10 @@ pub(super) async fn check(run: &Run, inputs: &Inputs<'_>) -> Result<ImporterRepo
 
     copy_sample(sample, copy.path())?;
 
+    // The importer writes the user's data into /work, so it gets a throwaway copy of the build
+    // and the real build folder never holds any of it
+    let work = WorkCopy::make(inputs.build, inputs.work)?;
+
     let sandbox: std::sync::Arc<dyn crate::stages::build::BuildSandbox> = std::sync::Arc::from(
         inputs
             .factory
@@ -140,7 +154,7 @@ pub(super) async fn check(run: &Run, inputs: &Inputs<'_>) -> Result<ImporterRepo
                 &run.state.id,
                 inputs.stack,
                 inputs.spec_dir,
-                inputs.build,
+                work.path(),
                 copy.path(),
             )
             .await?,
@@ -164,19 +178,73 @@ pub(super) async fn check(run: &Run, inputs: &Inputs<'_>) -> Result<ImporterRepo
     Ok(judge(&ran, &manifest))
 }
 
+/// A copy of the build folder that is removed when it goes out of scope
+pub(super) struct WorkCopy<'a>(&'a Path);
+
+impl<'a> WorkCopy<'a> {
+    /// Copy `build` to `dst`, skipping symlinks
+    pub(super) fn make(build: &Path, dst: &'a Path) -> Result<Self> {
+        let _ = std::fs::remove_dir_all(dst);
+
+        std::fs::create_dir_all(dst)?;
+
+        // Constructed first, so a failed copy is removed as well
+        let guard = Self(dst);
+
+        copy_build(build, dst)?;
+
+        Ok(guard)
+    }
+
+    pub(super) const fn path(&self) -> &Path {
+        self.0
+    }
+}
+
+impl Drop for WorkCopy<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0);
+    }
+}
+
+/// Copy a build folder, leaving out symlinks and anything that is not a file or a folder
+fn copy_build(src: &Path, dst: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let kind = std::fs::symlink_metadata(&path)?.file_type();
+
+        if kind.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_build(&path, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Read what an importer run says
 pub(super) fn judge(ran: &ImporterRun, manifest: &AppManifest) -> ImporterReport {
     match ran.state {
         HostState::NoCurl => {
             return ImporterReport::new(
                 ImporterStatus::Unverified,
-                "the stack image has no curl, so the app could not be started to import",
+                "the stack image has no HTTP client, so the app could not be started to import",
             );
         }
         HostState::Down => {
             return ImporterReport::new(
                 ImporterStatus::Failed,
                 "the app did not answer its health path in time, or it exited",
+            );
+        }
+        HostState::PortBusy => {
+            return ImporterReport::new(
+                ImporterStatus::Failed,
+                "something already answered on the app's port before the app started",
             );
         }
         HostState::Ran => {}
@@ -192,6 +260,12 @@ pub(super) fn judge(ran: &ImporterRun, manifest: &AppManifest) -> ImporterReport
 
     match ran.importer_exit {
         Some(0) => {}
+        Some(124) => {
+            report.status = ImporterStatus::Failed;
+            report.reason = Some("the importer timed out".to_owned());
+
+            return report;
+        }
         Some(code) => {
             report.status = ImporterStatus::Failed;
             report.reason = Some(format!("the importer exited with status {code}"));

@@ -2,9 +2,13 @@
 //!
 //! Every request and navigation passes the same guards as Study: the original's registrable
 //! domain only, no login, sign-up, payment, or account paths, robots.txt honored, and at most one
-//! request or navigation per second. Only GET requests are sent; a scenario with any other
-//! method, or marked rebuild-only, is skipped. Nothing seen here ever reaches the Build agent
+//! request or navigation per second, and at most a fixed number of them per run. The original is
+//! a live third-party site and is never written to: only GET requests are sent, a scenario with
+//! any other method, a `fill` step, or a rebuild-only mark is skipped, and a click on anything
+//! that could submit a form or run a script link is refused. Redirects are reported, not
+//! followed. Nothing seen here ever reaches the Build agent
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -14,13 +18,17 @@ use url::Url;
 
 use super::http::{HttpClient, HttpRequest, mismatch};
 use super::{Failure, Outcome, Side};
-use crate::stages::scenario::{Scenario, Step};
+use crate::stages::scenario::{Scenario, Step, is_bodyless};
 use crate::stages::study::browser::BrowserSession;
 use crate::stages::study::web_robots::RobotsCache;
-use crate::stages::study::web_tools::{NavGuard, sensitive_field};
+use crate::stages::study::web_tools::NavGuard;
 
 /// Time between requests and navigations
 const INTERVAL: Duration = Duration::from_secs(1);
+
+/// Most requests and navigations one Verify run sends to the original, unless the run options say
+/// otherwise
+pub const MAX_ORIGINAL_REQUESTS: u32 = 150;
 
 /// The original app, reachable only through the guards
 pub struct OriginalSide {
@@ -30,11 +38,14 @@ pub struct OriginalSide {
     http: Arc<dyn HttpClient>,
     browser: Option<Arc<dyn BrowserSession>>,
     interval: Duration,
+    max_requests: u32,
+    sent: AtomicU32,
     last_request: Mutex<Option<Instant>>,
     last_good: StdMutex<Option<Url>>,
 }
 
-enum Stepped {
+#[derive(Debug)]
+pub(super) enum Stepped {
     Pass,
     Fail(String),
     Refused(String),
@@ -60,6 +71,8 @@ impl OriginalSide {
             http,
             browser,
             interval: INTERVAL,
+            max_requests: MAX_ORIGINAL_REQUESTS,
+            sent: AtomicU32::new(0),
             last_request: Mutex::new(None),
             last_good: StdMutex::new(None),
         })
@@ -69,6 +82,14 @@ impl OriginalSide {
     #[must_use]
     pub const fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
+
+        self
+    }
+
+    /// Allow at most `max` requests and navigations in total
+    #[must_use]
+    pub const fn with_max_requests(mut self, max: u32) -> Self {
+        self.max_requests = max;
 
         self
     }
@@ -113,12 +134,12 @@ impl OriginalSide {
 
         Side {
             outcome: Outcome::Pass,
-            reason: None,
+            reason: scenario.dropped_body_note(),
             failure: None,
         }
     }
 
-    async fn step(&self, step: &Step) -> Stepped {
+    pub(super) async fn step(&self, step: &Step) -> Stepped {
         match step {
             Step::Http {
                 method,
@@ -136,14 +157,16 @@ impl OriginalSide {
                     return Stepped::Refused(message);
                 }
 
-                self.pace().await;
+                if let Err(message) = self.pace().await {
+                    return Stepped::Refused(message);
+                }
 
                 match self
                     .http
                     .send(&HttpRequest {
                         method: method.clone(),
                         url,
-                        body: body.clone(),
+                        body: body.clone().filter(|_| !is_bodyless(method)),
                     })
                     .await
                 {
@@ -156,7 +179,11 @@ impl OriginalSide {
             }
             Step::Visit { path } => self.visit(path).await,
             Step::Click { text } => self.click(text).await,
-            Step::Fill { label, value } => self.fill(label, value).await,
+            // Typing into the live site could write to it
+            Step::Fill { .. } => Stepped::Refused(
+                "typing into a field could write to the original, which is never written to"
+                    .to_owned(),
+            ),
             Step::ExpectText { contains } => self.expect_text(contains).await,
         }
     }
@@ -178,7 +205,17 @@ impl OriginalSide {
         Ok(())
     }
 
-    async fn pace(&self) {
+    /// Count one request or navigation against the budget, then wait out the interval
+    async fn pace(&self) -> Result<(), String> {
+        let sent = self.sent.fetch_add(1, Ordering::SeqCst);
+
+        if sent >= self.max_requests {
+            return Err(format!(
+                "the budget of {} requests to the original is spent",
+                self.max_requests
+            ));
+        }
+
         let mut last = self.last_request.lock().await;
 
         if let Some(at) = *last {
@@ -190,6 +227,10 @@ impl OriginalSide {
         }
 
         *last = Some(Instant::now());
+
+        drop(last);
+
+        Ok(())
     }
 
     fn browser(&self) -> Result<&Arc<dyn BrowserSession>, Stepped> {
@@ -246,7 +287,9 @@ impl OriginalSide {
             return Stepped::Refused(message);
         }
 
-        self.pace().await;
+        if let Err(message) = self.pace().await {
+            return Stepped::Refused(message);
+        }
 
         match browser.goto(url.as_str()).await {
             Ok(loaded) => self.landed(browser, &loaded.url).await,
@@ -285,21 +328,14 @@ impl OriginalSide {
         });
         let submit_like = element.is_submit || element.submit_like || script_link;
 
-        if submit_like && (element.form_has_password || element.page_has_password) {
+        // Anything that could submit a form or run a script can write to the original, with or
+        // without a password on the page
+        if submit_like {
             return Stepped::Refused(
-                "the page has a password field, so controls that could submit it are refused"
+                "the control could submit a form or run a script, and the original is never \
+                 written to"
                     .to_owned(),
             );
-        }
-
-        if submit_like
-            && let Some(action) = element
-                .form_action
-                .as_deref()
-                .and_then(|action| Url::parse(action).ok())
-            && let Err(message) = self.guard.check(&action)
-        {
-            return Stepped::Refused(format!("the control submits to {message}"));
         }
 
         let link = element
@@ -314,10 +350,10 @@ impl OriginalSide {
             return Stepped::Refused(message);
         }
 
-        let navigates = submit_like || link.is_some();
-
-        if navigates {
-            self.pace().await;
+        if link.is_some()
+            && let Err(message) = self.pace().await
+        {
+            return Stepped::Refused(message);
         }
 
         let before = browser.current_url().await;
@@ -325,40 +361,6 @@ impl OriginalSide {
         match browser.click(&element.ref_id).await {
             Ok(after) if before.as_deref() == Some(after.as_str()) => Stepped::Pass,
             Ok(after) => self.landed(browser, &after).await,
-            Err(message) => Stepped::Fail(message),
-        }
-    }
-
-    async fn fill(&self, label: &str, value: &str) -> Stepped {
-        let browser = match self.browser() {
-            Ok(browser) => browser,
-            Err(stepped) => return stepped,
-        };
-        let snapshot = match browser.snapshot().await {
-            Ok(snapshot) => snapshot,
-            Err(message) => return Stepped::Fail(message),
-        };
-        let Some(element) = find(&snapshot.elements, label, |e| {
-            [
-                e.label.as_deref(),
-                e.name.as_deref(),
-                e.id.as_deref(),
-                Some(e.text.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            .map(str::to_owned)
-            .collect()
-        }) else {
-            return Stepped::Fail("no field with that label is on the page".to_owned());
-        };
-
-        if let Some(reason) = sensitive_field(&element) {
-            return Stepped::Refused(reason.to_owned());
-        }
-
-        match browser.type_text(&element.ref_id, value).await {
-            Ok(()) => Stepped::Pass,
             Err(message) => Stepped::Fail(message),
         }
     }

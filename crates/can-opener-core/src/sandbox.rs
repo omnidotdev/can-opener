@@ -1697,6 +1697,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs Docker; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    #[allow(clippy::too_many_lines)]
     async fn verify_host_runs_the_app_and_the_importer_inside_the_sandbox() {
         use std::sync::Arc;
 
@@ -1745,6 +1746,7 @@ mod tests {
             importer_cmd: Some("echo \"imported: $(ls /sample | wc -l)\"".to_owned()),
             count_cmd: Some("echo 2".to_owned()),
             count_path: Some("/count".to_owned()),
+            health_timeout_secs: None,
         };
         let request = |keys: &[&str]| HostRequest {
             method: "GET".to_owned(),
@@ -1768,6 +1770,24 @@ mod tests {
 
         assert_eq!(first.status, 200);
         assert!(first.missing_keys.is_empty(), "{first:?}");
+
+        // A path with brackets and braces is sent as written, not taken for a glob
+        let globbed = host
+            .run_http(
+                &manifest,
+                &[vec![HostRequest {
+                    path: "/a[0]/b{1}".to_owned(),
+                    ..request(&[])
+                }]],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            globbed.groups[0][0].as_ref().unwrap().status,
+            200,
+            "{globbed:?}"
+        );
         assert_eq!(second.missing_keys, ["zzz"]);
         assert!(second.snippet.contains("\"id\""), "{second:?}");
 
@@ -1810,6 +1830,98 @@ mod tests {
             write.exit_code, 0,
             "the sample must be read-only: {write:?}"
         );
+
+        sandbox.teardown().await.unwrap();
+
+        assert_eq!(leftovers(&id).await.trim(), "");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Docker and internet; set CAN_OPENER_DOCKER_TESTS=1 and run with --include-ignored"]
+    async fn verify_host_sends_requests_in_an_image_without_curl() {
+        use std::sync::Arc;
+
+        use crate::stages::build::BuildSandbox;
+        use crate::stages::build::manifest::AppManifest;
+        use crate::stages::verify::host::{HostRequest, HostState, RebuildHost, SandboxHost};
+
+        if !docker_tests_enabled() {
+            return;
+        }
+
+        let id = unique_id("nocurl");
+        let spec = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+
+        fixture_spec(spec.path());
+        std::fs::write(
+            build.path().join("server.ts"),
+            r#"Bun.serve({ port: 8080, fetch(req) {
+  const u = new URL(req.url);
+  if (u.pathname === "/redir") return new Response(null, { status: 302, headers: { location: "/x" } });
+  return new Response(JSON.stringify({ id: 1, path: u.pathname + u.search }), {
+    status: u.pathname === "/missing" ? 404 : 200,
+    headers: { "content-type": "application/json" },
+  });
+} });
+"#,
+        )
+        .unwrap();
+
+        let sandbox = Arc::new(
+            Sandbox::start(&id, &plain_stack("oven/bun:1"), spec.path(), build.path())
+                .await
+                .unwrap(),
+        );
+        let host = SandboxHost::new(Arc::clone(&sandbox) as Arc<dyn BuildSandbox>);
+        let manifest = AppManifest {
+            start_cmd: "bun server.ts".to_owned(),
+            port: 8080,
+            health_path: "/health".to_owned(),
+            importer_cmd: None,
+            count_cmd: None,
+            count_path: None,
+            health_timeout_secs: None,
+        };
+        let request = |method: &str, path: &str, status: u16, keys: &[&str]| HostRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body: (method == "POST").then(|| serde_json::json!({ "name": "it's" })),
+            expect_status: status,
+            expect_keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+        };
+        let run = host
+            .run_http(
+                &manifest,
+                &[vec![
+                    request("GET", "/items?x=1", 200, &["id", "path"]),
+                    request("GET", "/a[0]/b{1}", 200, &["id"]),
+                    request("POST", "/items", 200, &["id"]),
+                    request("GET", "/missing", 404, &[]),
+                    request("GET", "/redir", 302, &[]),
+                    request("GET", "/items", 200, &["zzz"]),
+                ]],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(run.state, HostState::Ran, "{run:?}");
+
+        let group = &run.groups[0];
+        let statuses: Vec<u16> = group.iter().map(|r| r.as_ref().unwrap().status).collect();
+
+        assert_eq!(statuses, [200, 200, 200, 404, 302, 200], "{run:?}");
+        assert_eq!(group[0].as_ref().unwrap().missing_keys.len(), 0);
+        assert_eq!(group[5].as_ref().unwrap().missing_keys, ["zzz"]);
+
+        // Nothing the app started survives the run
+        let left = sh(
+            &sandbox,
+            "for d in /proc/[0-9]*; do tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -qx CO_APP_RUN=1 && echo alive; done; true",
+        )
+        .await;
+
+        assert_eq!(left.stdout.trim(), "", "{left:?}");
 
         sandbox.teardown().await.unwrap();
 

@@ -28,11 +28,33 @@
 //!
 //! # Headline
 //!
-//! `total` counts the scenarios checked on the rebuild (rebuild `pass` or `fail`), `matched` the
-//! ones that pass on the rebuild and whose original result is `pass` or `skipped` (skipped means
-//! by policy: rebuild-only, non-GET, a guard refusal, no original run). A scenario that fails on
-//! the original does not match. Scenarios that could not be checked on the rebuild are counted in
-//! `unchecked` and left out of `total`
+//! Every scenario ends in one of these, by its rebuild and original results:
+//!
+//! - `compared_match`: passes on the rebuild and on the original, so the two were compared
+//! - `spec_only_pass`: passes on the rebuild, and the original was skipped (by policy: rebuild
+//!   only, a non-GET request, a `fill`, a guard refusal, the request budget, or no original run)
+//!   or not run at all, so it holds the spec and nothing was compared
+//! - `unchecked`: could not run on the rebuild (page steps, no HTTP client, no service declared)
+//! - the rest ran on the rebuild and failed, or passed there while failing on the original
+//!
+//! `total` counts the scenarios checked on the rebuild (rebuild `pass` or `fail`), and `matched`
+//! is `compared_match + spec_only_pass`. The `text` reads "X of Y checked behaviors match the
+//! original; Z follow the spec only; U not checkable", where X is `compared_match`, Y is `total`,
+//! Z is `spec_only_pass`, and U is `unchecked`; the last two clauses are left out when zero
+//!
+//! # The original is never written to
+//!
+//! It is a live third-party site. Only GET requests are sent; a scenario with a `fill` step runs
+//! on the rebuild only; a click on anything that could submit a form or run a script is refused;
+//! redirects are not followed; and one run sends at most a fixed number of requests (150, or
+//! `max_original_requests` in the run options)
+//!
+//! # What the original decides
+//!
+//! The original informs Verify in one bit per scenario: whether it passed there. A scenario that
+//! fails on the original most likely encodes a wrong expectation (the spec or the scenario is
+//! off), so it is not sent to the Build agent as a fix task, and its row says
+//! `excluded_from_fix`. No response or page text from the original leaves this stage
 
 pub mod host;
 pub mod http;
@@ -42,6 +64,7 @@ mod importer;
 mod original;
 mod rebuild;
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -66,6 +89,10 @@ pub const PARITY_FILE: &str = "parity.json";
 
 /// Importer report file name, inside `<run>/verify/`
 pub const IMPORTER_FILE: &str = "importer.json";
+
+/// Folder of the throwaway build copy the importer runs in, inside `<run>/verify/`; removed when
+/// the check ends
+pub const IMPORTER_WORK: &str = "importer-work";
 
 /// Scenario folder name, inside `<run>/verify/`
 pub const SCENARIO_DIR: &str = "scenarios";
@@ -115,6 +142,9 @@ pub struct ScenarioResult {
     pub original: Outcome,
     /// Result against the rebuild
     pub rebuild: Outcome,
+    /// The scenario failed on both sides, and the original's failure kept it out of the fix tasks
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded_from_fix: bool,
     /// Why, for anything that failed or was skipped
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -124,12 +154,20 @@ pub struct ScenarioResult {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Headline {
     /// Scenarios that pass on the rebuild and pass or are skipped by policy on the original
+    /// (`compared_match + spec_only_pass`)
     pub matched: usize,
     /// Scenarios checked on the rebuild
     pub total: usize,
-    /// Scenarios that could not be checked on the rebuild
+    /// Scenarios that pass on the rebuild and on the original: actually compared
+    #[serde(default)]
+    pub compared_match: usize,
+    /// Scenarios that pass on the rebuild while the original was skipped or not run: they hold the
+    /// spec, and nothing was compared
+    #[serde(default)]
+    pub spec_only_pass: usize,
+    /// Scenarios that could not be checked on the rebuild, page steps included
     pub unchecked: usize,
-    /// `X of Y behaviors match`
+    /// `X of Y checked behaviors match the original; Z follow the spec only; U not checkable`
     pub text: String,
 }
 
@@ -203,7 +241,7 @@ async fn open_original(run: &Run, assets: &Path) -> Result<Option<OriginalSide>>
     let guard = NavGuard::new(&start)
         .ok_or_else(|| stage_error("the web target URL has no host or carries credentials"))?;
     let robots = RobotsCache::new(http_client(&guard)?);
-    let client = http::ReqwestHttp::new(&start, Some(guard.clone()))?;
+    let client = http::ReqwestHttp::new()?;
     let browser: Option<Arc<dyn BrowserSession>> = match ChromiumSession::launch(
         Arc::new(guard),
         robots.clone(),
@@ -217,7 +255,16 @@ async fn open_original(run: &Run, assets: &Path) -> Result<Option<OriginalSide>>
         Err(err) => return Err(err),
     };
 
-    Ok(OriginalSide::new(start, Arc::new(client), browser, robots))
+    let side = OriginalSide::new(start, Arc::new(client), browser, robots);
+
+    Ok(side.map(|side| {
+        side.with_max_requests(
+            run.state
+                .options
+                .max_original_requests
+                .unwrap_or(original::MAX_ORIGINAL_REQUESTS),
+        )
+    }))
 }
 
 /// Verify the rebuild
@@ -298,6 +345,7 @@ pub async fn run_with(
         report: &report,
         features: &features,
         scenarios: &scenarios,
+        originals: &originals,
         web,
         spec_dir: &spec_dir,
         build: &build,
@@ -326,6 +374,7 @@ pub async fn run_with(
             stack: &stack,
             spec_dir: &spec_dir,
             build: &build,
+            work: &verify.join(IMPORTER_WORK),
         },
     )
     .await?;
@@ -348,6 +397,7 @@ struct Phase<'a> {
     report: &'a BuildReport,
     features: &'a [String],
     scenarios: &'a [Scenario],
+    originals: &'a [Side],
     web: bool,
     spec_dir: &'a Path,
     build: &'a Path,
@@ -387,7 +437,7 @@ async fn rebuild_phase(
     let left = fix::remaining(budget, &inputs.report.usage);
 
     while rounds < MAX_FIX_ROUNDS {
-        let failing = failing(inputs.scenarios, &evaluated);
+        let failing = failing(inputs.scenarios, inputs.originals, &evaluated);
 
         if failing.is_empty() {
             break;
@@ -417,15 +467,26 @@ async fn rebuild_phase(
         }
 
         let Some(active) = fixer.as_mut() else { break };
+        let round = active.round(&task).await?;
 
-        if matches!(active.round(&task).await?, fix::Round::OutOfBudget) {
-            notes.push("the Build token budget ran out during a fix round".to_owned());
-
-            break;
-        }
-
+        // A round that stopped may still have changed the build before it did, so the results
+        // are taken again either way
         rounds += 1;
         evaluated = rebuild::evaluate(&check, inputs.scenarios).await?;
+
+        match round {
+            fix::Round::Done => {}
+            fix::Round::OutOfBudget => {
+                notes.push("the Build token budget ran out during a fix round".to_owned());
+
+                break;
+            }
+            fix::Round::Stopped(note) => {
+                notes.push(note);
+
+                break;
+            }
+        }
     }
 
     if let Some(fixer) = fixer {
@@ -451,23 +512,28 @@ async fn rebuild_phase(
 }
 
 /// The rebuild's failures, scenarios first and then a repo's feature tests
+///
+/// A scenario that also fails on the original is left out: it most likely encodes a wrong
+/// expectation, and fixing the rebuild to meet it would be wrong. That is a deliberate one-bit use
+/// of the original (pass or fail, never what it returned); see the module docs
 fn failing<'a>(
     scenarios: &'a [Scenario],
+    originals: &[Side],
     evaluated: &'a rebuild::Evaluated,
 ) -> Vec<fix::Failing<'a>> {
-    let from_scenarios =
-        scenarios
-            .iter()
-            .zip(&evaluated.scenarios)
-            .filter_map(|(scenario, side)| {
-                (side.outcome == Outcome::Fail).then_some(())?;
+    let from_scenarios = scenarios
+        .iter()
+        .zip(originals)
+        .zip(&evaluated.scenarios)
+        .filter_map(|((scenario, original), side)| {
+            (side.outcome == Outcome::Fail && original.outcome != Outcome::Fail).then_some(())?;
 
-                Some(fix::Failing {
-                    id: &scenario.id,
-                    feature: &scenario.feature,
-                    failure: side.failure.as_ref()?,
-                })
-            });
+            Some(fix::Failing {
+                id: &scenario.id,
+                feature: &scenario.feature,
+                failure: side.failure.as_ref()?,
+            })
+        });
     let from_tests = evaluated.tests.iter().filter_map(|(feature, side)| {
         (side.outcome == Outcome::Fail).then_some(())?;
 
@@ -539,22 +605,45 @@ fn parity(scenarios: &[Scenario], originals: &[Side], rebuilt: &Rebuilt, web: bo
         .iter()
         .filter(|row| row.rebuild != Outcome::Skipped)
         .count();
-    let matched = rows
+    let compared_match = rows
         .iter()
-        .filter(|row| row.rebuild == Outcome::Pass && row.original != Outcome::Fail)
+        .filter(|row| row.rebuild == Outcome::Pass && row.original == Outcome::Pass)
         .count();
+    let spec_only_pass = rows
+        .iter()
+        .filter(|row| row.rebuild == Outcome::Pass && row.original == Outcome::Skipped)
+        .count();
+    let unchecked = rows.len() - total;
 
     Parity {
         headline: Headline {
-            matched,
+            matched: compared_match + spec_only_pass,
             total,
-            unchecked: rows.len() - total,
-            text: format!("{matched} of {total} behaviors match"),
+            compared_match,
+            spec_only_pass,
+            unchecked,
+            text: headline_text(compared_match, total, spec_only_pass, unchecked),
         },
         fix_rounds: rebuilt.rounds,
         notes: rebuilt.notes.clone(),
         scenarios: rows,
     }
+}
+
+/// `X of Y checked behaviors match the original; Z follow the spec only; U not checkable`, with
+/// the last two clauses left out when zero
+fn headline_text(compared: usize, total: usize, spec_only: usize, unchecked: usize) -> String {
+    let mut text = format!("{compared} of {total} checked behaviors match the original");
+
+    if spec_only > 0 {
+        let _ = write!(text, "; {spec_only} follow the spec only");
+    }
+
+    if unchecked > 0 {
+        let _ = write!(text, "; {unchecked} not checkable");
+    }
+
+    text
 }
 
 fn row(id: &str, feature: &str, original: &Side, rebuild: &Side) -> ScenarioResult {
@@ -573,6 +662,7 @@ fn row(id: &str, feature: &str, original: &Side, rebuild: &Side) -> ScenarioResu
         feature: feature.to_owned(),
         original: original.outcome,
         rebuild: rebuild.outcome,
+        excluded_from_fix: original.outcome == Outcome::Fail && rebuild.outcome == Outcome::Fail,
         reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
     }
 }

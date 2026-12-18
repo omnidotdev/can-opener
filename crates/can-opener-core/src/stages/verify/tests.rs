@@ -52,6 +52,7 @@ fn options(sample: Option<PathBuf>, max_tokens: Option<u64>) -> RunOptions {
         allowed_names: Vec::new(),
         allow_partial_leak_corpus: false,
         max_build_tokens: max_tokens,
+        max_original_requests: None,
     }
 }
 
@@ -171,6 +172,7 @@ struct SandboxLog {
     starts: AtomicUsize,
     torn: AtomicUsize,
     sample_starts: Mutex<Vec<(PathBuf, Vec<String>)>>,
+    work_starts: Mutex<Vec<PathBuf>>,
 }
 
 struct FakeFactory(Arc<SandboxLog>);
@@ -210,6 +212,14 @@ impl SandboxFactory for FakeFactory {
             .lock()
             .unwrap()
             .push((sample_dir.to_path_buf(), names));
+        self.0
+            .work_starts
+            .lock()
+            .unwrap()
+            .push(build_dir.to_path_buf());
+
+        // What an importer does: it leaves the user's data in the folder mounted at /work
+        std::fs::write(build_dir.join("imported-user-data.db"), "PRIVATE-ROWS").unwrap();
 
         self.start(run_id, stack, spec_dir, build_dir).await
     }
@@ -287,12 +297,14 @@ impl RebuildHost for FakeHost {
                                     status: 500,
                                     missing_keys: Vec::new(),
                                     snippet: format!("rebuild says 500 on {}", request.path),
+                                    unsupported: false,
                                 }
                             } else {
                                 HostResponse {
                                     status: request.expect_status,
                                     missing_keys: Vec::new(),
                                     snippet: String::new(),
+                                    unsupported: false,
                                 }
                             })
                         })
@@ -504,8 +516,13 @@ async fn parity_counts_matches_and_leaves_out_what_cannot_be_checked() {
     // original (404), and page steps cannot run on the rebuild so that one is not checked
     assert_eq!(outcome.headline.matched, 2);
     assert_eq!(outcome.headline.total, 3);
+    assert_eq!(outcome.headline.compared_match, 1);
+    assert_eq!(outcome.headline.spec_only_pass, 1);
     assert_eq!(outcome.headline.unchecked, 1);
-    assert_eq!(outcome.headline.text, "2 of 3 behaviors match");
+    assert_eq!(
+        outcome.headline.text,
+        "1 of 3 checked behaviors match the original; 1 follow the spec only; 1 not checkable"
+    );
     assert_eq!(outcome.fix_rounds, 0);
 
     let saved = parity(fx.dir.path());
@@ -813,7 +830,10 @@ async fn fix_rounds_never_carry_the_originals_responses() {
 
     assert_eq!(outcome.fix_rounds, 3);
     assert_eq!(host.calls.load(Ordering::SeqCst), 4);
-    assert_eq!(outcome.headline.text, "0 of 2 behaviors match");
+    assert_eq!(
+        outcome.headline.text,
+        "0 of 2 checked behaviors match the original; 1 not checkable"
+    );
 
     // The original answered the page and the API, and none of it reached any model turn
     assert!(http.calls().len() >= 2);
@@ -872,7 +892,10 @@ async fn a_fix_that_works_ends_the_loop_and_updates_the_report() {
     .unwrap();
 
     assert_eq!(outcome.fix_rounds, 1);
-    assert_eq!(outcome.headline.text, "4 of 4 behaviors match");
+    assert_eq!(
+        outcome.headline.text,
+        "0 of 4 checked behaviors match the original; 4 follow the spec only"
+    );
 
     let saved: BuildReport =
         serde_json::from_slice(&std::fs::read(fx.dir.path().join("build-report.json")).unwrap())
@@ -1014,7 +1037,10 @@ async fn an_app_that_does_not_start_is_a_failure() {
     .await
     .unwrap();
 
-    assert_eq!(outcome.headline.text, "0 of 2 behaviors match");
+    assert_eq!(
+        outcome.headline.text,
+        "0 of 2 checked behaviors match the original"
+    );
     assert!(
         row(&parity(fx.dir.path()), "F1-list")
             .reason
@@ -1300,6 +1326,7 @@ fn manifest(count_cmd: bool) -> AppManifest {
         importer_cmd: Some("y".to_owned()),
         count_cmd: count_cmd.then(|| "z".to_owned()),
         count_path: None,
+        health_timeout_secs: None,
     }
 }
 
@@ -1405,4 +1432,597 @@ fn test_output_maps_to_features() {
     let unclear = map_tests(&exec_result(1, "something broke", ""), &features[..1], &[]);
 
     assert_eq!(unclear[0].1.outcome, Outcome::Fail);
+}
+
+// Read-only original
+
+fn submit_button(index: usize, text: &str) -> crate::stages::study::browser::ElementInfo {
+    crate::stages::study::browser::ElementInfo {
+        ref_id: format!("e{index}"),
+        tag: "button".to_owned(),
+        text: text.to_owned(),
+        is_submit: true,
+        submit_like: true,
+        ..crate::stages::study::browser::ElementInfo::default()
+    }
+}
+
+#[tokio::test]
+async fn a_submit_like_click_is_refused_on_the_original_without_a_password() {
+    let server = robots_server().await;
+    let base = server.uri();
+    let http = FakeHttp::serving(&[]);
+    let session = Arc::new(FakeSession::new(vec![(
+        &format!("{base}/items"),
+        FakePage {
+            title: "Items".to_owned(),
+            text: "Items".to_owned(),
+            elements: vec![
+                submit_button(0, "Save changes"),
+                link(1, "Run it", "javascript:void(0)"),
+                link(2, "Nowhere", ""),
+            ],
+            ..FakePage::default()
+        },
+    )]));
+    let side = original(
+        &server,
+        &http,
+        Some(Arc::clone(&session) as Arc<dyn BrowserSession>),
+    );
+
+    for text in ["save changes", "run it", "nowhere"] {
+        let result = side
+            .run(&scenario(
+                "F1-a",
+                vec![
+                    Step::Visit {
+                        path: "/items".to_owned(),
+                    },
+                    Step::Click {
+                        text: text.to_owned(),
+                    },
+                ],
+            ))
+            .await;
+
+        assert_eq!(result.outcome, Outcome::Skipped, "{text}: {result:?}");
+        assert!(result.reason.unwrap().contains("never written to"));
+    }
+
+    assert_eq!(session.clicked().len(), 0);
+}
+
+#[tokio::test]
+async fn fill_steps_never_reach_the_original() {
+    let server = robots_server().await;
+    let base = server.uri();
+    let http = FakeHttp::serving(&[]);
+    let session = Arc::new(FakeSession::new(vec![(
+        &format!("{base}/items"),
+        FakePage {
+            title: "Items".to_owned(),
+            elements: vec![crate::stages::study::browser::fake::input(
+                0, "text", "name", "Name",
+            )],
+            ..FakePage::default()
+        },
+    )]));
+    let side = original(
+        &server,
+        &http,
+        Some(Arc::clone(&session) as Arc<dyn BrowserSession>),
+    );
+
+    // A scenario with a fill is rebuild-only: it is skipped before it opens a page
+    let result = side
+        .run(&scenario(
+            "F1-a",
+            vec![
+                Step::Visit {
+                    path: "/items".to_owned(),
+                },
+                Step::Fill {
+                    label: "Name".to_owned(),
+                    value: "x".to_owned(),
+                },
+            ],
+        ))
+        .await;
+
+    assert_eq!(result.outcome, Outcome::Skipped);
+    assert!(result.reason.unwrap().contains("fills in a field"));
+    assert_eq!(session.loads().len(), 0);
+
+    // And the step itself refuses, should one ever reach it
+    side.step(&Step::Visit {
+        path: "/items".to_owned(),
+    })
+    .await;
+
+    let stepped = side
+        .step(&Step::Fill {
+            label: "Name".to_owned(),
+            value: "x".to_owned(),
+        })
+        .await;
+
+    assert!(matches!(stepped, super::original::Stepped::Refused(_)));
+    assert_eq!(session.typed().len(), 0);
+}
+
+#[tokio::test]
+async fn the_original_reports_a_redirect_and_sends_no_body_on_a_get() {
+    let server = MockServer::start().await;
+
+    Mock::given(path("/old"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/new"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/new"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(path("/echo"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let client = super::http::ReqwestHttp::new().unwrap();
+    let url = |p: &str| url::Url::parse(&format!("{}{p}", server.uri())).unwrap();
+    let redirected = client
+        .send(&HttpRequest {
+            method: "GET".to_owned(),
+            url: url("/old"),
+            body: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(redirected.status, 302);
+
+    client
+        .send(&HttpRequest {
+            method: "GET".to_owned(),
+            url: url("/echo"),
+            body: Some(json!({ "a": 1 })),
+        })
+        .await
+        .unwrap();
+
+    let received = server.received_requests().await.unwrap();
+
+    assert!(received.iter().all(|r| r.url.path() != "/new"));
+    assert_eq!(
+        received
+            .iter()
+            .find(|r| r.url.path() == "/echo")
+            .unwrap()
+            .body
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_get_with_a_body_runs_without_it_and_says_so() {
+    let server = robots_server().await;
+    let http = FakeHttp::serving(&[("/items", 200, "{}")]);
+    let side = original(&server, &http, None);
+    let mut with_body = get("/items");
+
+    if let Step::Http { body, .. } = &mut with_body {
+        *body = Some(json!({ "a": 1 }));
+    }
+
+    let scenario = scenario("F1-a", vec![with_body]);
+    let result = side.run(&scenario).await;
+
+    assert_eq!(result.outcome, Outcome::Pass);
+    assert!(result.reason.unwrap().contains("body was not sent"));
+    assert!(scenario.dropped_body_note().is_some());
+}
+
+#[tokio::test]
+async fn the_request_budget_stops_the_original() {
+    let server = robots_server().await;
+    let http = FakeHttp::serving(&[("/a", 200, "x")]);
+    let side = original(&server, &http, None).with_max_requests(2);
+    let result = side
+        .run(&scenario("F1-a", vec![get("/a"), get("/a"), get("/a")]))
+        .await;
+
+    assert_eq!(result.outcome, Outcome::Skipped);
+    assert!(result.reason.unwrap().contains("budget of 2 requests"));
+    assert_eq!(http.calls().len(), 2);
+
+    // Later scenarios are skipped without a request
+    let later = side.run(&scenario("F1-b", vec![get("/a")])).await;
+
+    assert_eq!(later.outcome, Outcome::Skipped);
+    assert_eq!(http.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn the_run_option_sets_the_request_budget() {
+    let mut fx = fixture(web(), Some(MANIFEST));
+
+    fx.run.state.options.max_original_requests = Some(7);
+
+    let options = serde_json::to_string(&fx.run.state.options).unwrap();
+
+    assert!(options.contains("\"max_original_requests\":7"));
+    assert_eq!(super::original::MAX_ORIGINAL_REQUESTS, 150);
+}
+
+// Fix loop
+
+#[tokio::test]
+async fn a_budget_stop_takes_the_results_again() {
+    let mut fx = fixture_with(web(), Some(MANIFEST), None, Some(500), vec![Stage::Build]);
+    let mut replies = generation(&[
+        scenario_json(
+            "F1-list",
+            "F1",
+            false,
+            &[step_http("GET", "/items", 200, &[])],
+        ),
+        scenario_json(
+            "F2-list",
+            "F2",
+            false,
+            &[step_http("GET", "/pages", 200, &[])],
+        ),
+    ]);
+    let mut spent = Reply::text("partial work");
+
+    spent.usage = Usage {
+        input_tokens: 900,
+        output_tokens: 100,
+        ..Usage::default()
+    };
+    replies.push(spent);
+
+    let provider = ScriptedProvider::new(replies);
+    // The first run fails, the build was changed before the budget ran out, the second passes
+    let host = FakeHost::new(1);
+    let outcome = run_with(
+        &mut fx.run,
+        &provider,
+        &FakeFactory(Arc::default()),
+        None,
+        &hosting(&host),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(host.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.fix_rounds, 1);
+    assert_eq!(outcome.headline.matched, 2);
+
+    let saved = parity(fx.dir.path());
+
+    assert!(saved.notes[0].contains("ran out"));
+    assert_eq!(row(&saved, "F1-list").rebuild, Outcome::Pass);
+}
+
+#[tokio::test]
+async fn a_fix_round_that_ends_early_is_a_note_and_verify_continues() {
+    let mut fx = fixture(web(), Some(MANIFEST));
+    let mut replies = generation(&[
+        scenario_json(
+            "F1-list",
+            "F1",
+            false,
+            &[step_http("GET", "/items", 200, &[])],
+        ),
+        scenario_json(
+            "F2-list",
+            "F2",
+            false,
+            &[step_http("GET", "/pages", 200, &[])],
+        ),
+    ]);
+
+    replies.push(Reply::refusal("policy", "no"));
+
+    let provider = ScriptedProvider::new(replies);
+    let host = FakeHost::new(usize::MAX);
+    let outcome = run_with(
+        &mut fx.run,
+        &provider,
+        &FakeFactory(Arc::default()),
+        None,
+        &hosting(&host),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.fix_rounds, 1);
+    assert!(fx.run.state.completed.contains(&Stage::Verify));
+
+    let saved = parity(fx.dir.path());
+
+    assert!(saved.notes[0].contains("ended early"));
+    assert_eq!(row(&saved, "F1-list").rebuild, Outcome::Fail);
+}
+
+#[tokio::test]
+async fn scenarios_that_fail_on_the_original_are_not_fix_tasks() {
+    let server = robots_server().await;
+    // No routes: both scenarios fail on the original
+    let http = FakeHttp::serving(&[]);
+    let mut fx = fixture(web(), Some(MANIFEST));
+    let provider = ScriptedProvider::new(generation(&[
+        scenario_json(
+            "F1-list",
+            "F1",
+            false,
+            &[step_http("GET", "/items", 200, &[])],
+        ),
+        scenario_json(
+            "F2-list",
+            "F2",
+            false,
+            &[step_http("GET", "/pages", 200, &[])],
+        ),
+    ]));
+    let host = FakeHost::new(usize::MAX);
+    let side = original(&server, &http, None);
+    let outcome = run_with(
+        &mut fx.run,
+        &provider,
+        &FakeFactory(Arc::default()),
+        Some(&side),
+        &hosting(&host),
+    )
+    .await
+    .unwrap();
+
+    // No fix round, so no model turn beyond the scenario writer's
+    assert_eq!(outcome.fix_rounds, 0);
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+
+    let saved = parity(fx.dir.path());
+
+    assert!(row(&saved, "F1-list").excluded_from_fix);
+    assert_eq!(row(&saved, "F1-list").original, Outcome::Fail);
+    assert_eq!(row(&saved, "F1-list").rebuild, Outcome::Fail);
+}
+
+struct BrokenBrowser;
+
+#[async_trait::async_trait]
+impl BrowserSession for BrokenBrowser {
+    async fn goto(&self, _url: &str) -> Result<crate::stages::study::browser::Loaded, String> {
+        Err("ORIGINAL-BROWSER-ERROR net::ERR_TUNNEL".to_owned())
+    }
+
+    async fn current_url(&self) -> Option<String> {
+        None
+    }
+
+    async fn snapshot(&self) -> Result<crate::stages::study::browser::PageSnapshot, String> {
+        Err("ORIGINAL-BROWSER-ERROR".to_owned())
+    }
+
+    async fn element(
+        &self,
+        _element_ref: &str,
+    ) -> Result<crate::stages::study::browser::ElementInfo, String> {
+        Err("ORIGINAL-BROWSER-ERROR".to_owned())
+    }
+
+    async fn click(&self, _element_ref: &str) -> Result<String, String> {
+        Err("ORIGINAL-BROWSER-ERROR".to_owned())
+    }
+
+    async fn type_text(&self, _element_ref: &str, _text: &str) -> Result<(), String> {
+        Err("ORIGINAL-BROWSER-ERROR".to_owned())
+    }
+
+    async fn screenshot(&self) -> Result<Vec<u8>, String> {
+        Err("ORIGINAL-BROWSER-ERROR".to_owned())
+    }
+
+    async fn drain_network(&self) -> Vec<crate::stages::study::browser::NetRecord> {
+        Vec::new()
+    }
+
+    async fn back(&self) -> Result<(), String> {
+        Err("ORIGINAL-BROWSER-ERROR".to_owned())
+    }
+
+    async fn close(&self) {}
+}
+
+#[tokio::test]
+async fn the_originals_browser_errors_stay_out_of_every_model_turn() {
+    let server = robots_server().await;
+    let http = FakeHttp::serving(&[("/items", 200, "{}")]);
+    let mut fx = fixture(web(), Some(MANIFEST));
+    let mut replies = generation(&[
+        scenario_json(
+            "F1-list",
+            "F1",
+            false,
+            &[step_http("GET", "/items", 200, &[])],
+        ),
+        scenario_json(
+            "F2-page",
+            "F2",
+            false,
+            &[json!({ "do": "visit", "path": "/items" })],
+        ),
+    ]);
+
+    replies.extend((0..3).map(|_| Reply::text("tried")));
+
+    let provider = ScriptedProvider::new(replies);
+    let host = FakeHost::new(usize::MAX);
+    let side = original(&server, &http, Some(Arc::new(BrokenBrowser)));
+
+    run_with(
+        &mut fx.run,
+        &provider,
+        &FakeFactory(Arc::default()),
+        Some(&side),
+        &hosting(&host),
+    )
+    .await
+    .unwrap();
+
+    // The error is in the report, which no model reads, and in none of the turns
+    let saved = parity(fx.dir.path());
+
+    assert!(
+        row(&saved, "F2-page")
+            .reason
+            .as_ref()
+            .unwrap()
+            .contains("ORIGINAL-BROWSER-ERROR")
+    );
+    assert!(provider.turns().len() > 3);
+    assert!(!format!("{:?}", provider.turns()).contains("ORIGINAL-BROWSER-ERROR"));
+}
+
+#[test]
+fn the_headline_counts_what_was_compared_and_what_was_not() {
+    use super::headline_text;
+
+    assert_eq!(
+        headline_text(3, 5, 0, 0),
+        "3 of 5 checked behaviors match the original"
+    );
+    assert_eq!(
+        headline_text(2, 6, 3, 1),
+        "2 of 6 checked behaviors match the original; 3 follow the spec only; 1 not checkable"
+    );
+    assert_eq!(
+        headline_text(0, 4, 4, 0),
+        "0 of 4 checked behaviors match the original; 4 follow the spec only"
+    );
+    assert_eq!(
+        headline_text(0, 0, 0, 2),
+        "0 of 0 checked behaviors match the original; 2 not checkable"
+    );
+}
+
+// Importer and the build folder
+
+#[tokio::test]
+async fn the_importer_never_touches_the_real_build_folder() {
+    let sample = sample_dir();
+    let (saved, log, fx) = run_importer_case(
+        Some(IMPORTER_MANIFEST),
+        Some(sample.path()),
+        Some(importer_run(
+            0,
+            "imported: 3",
+            Some((200, r#"{"count": 3}"#)),
+        )),
+    )
+    .await;
+
+    assert_eq!(saved.status, ImporterStatus::Verified);
+
+    // The sandbox with the sample got a copy, which wrote the user's data and was then deleted
+    let work = log.work_starts.lock().unwrap().clone();
+    let build = fx.dir.path().join("build");
+
+    assert_eq!(work.len(), 1);
+    assert_ne!(work[0], build);
+    assert!(!work[0].exists());
+    assert!(!fx.dir.path().join("verify/importer-work").exists());
+
+    let mut names: Vec<String> = std::fs::read_dir(&build)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+
+    names.sort();
+
+    assert_eq!(names, ["can-opener.json"]);
+}
+
+#[test]
+fn the_build_copy_skips_links_and_is_removed() {
+    let build = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let dst = work.path().join("importer-work");
+
+    std::fs::write(build.path().join("app.ts"), "x").unwrap();
+    std::fs::create_dir(build.path().join("src")).unwrap();
+    std::fs::write(build.path().join("src/a.ts"), "y").unwrap();
+    std::fs::write(outside.path().join("secret"), "s").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), build.path().join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), build.path().join("filelink"))
+            .unwrap();
+    }
+
+    {
+        let copy = super::importer::WorkCopy::make(build.path(), &dst).unwrap();
+
+        assert!(copy.path().join("app.ts").is_file());
+        assert!(copy.path().join("src/a.ts").is_file());
+        assert!(!copy.path().join("dirlink").exists());
+        assert!(!copy.path().join("filelink").exists());
+        assert!(std::fs::symlink_metadata(copy.path().join("dirlink")).is_err());
+    }
+
+    assert!(!dst.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_file_or_a_folder_is_a_usable_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("export.csv");
+    let fifo = dir.path().join("pipe");
+
+    std::fs::write(&file, "a").unwrap();
+
+    assert!(super::importer::check_sample(&file).is_ok());
+    assert!(super::importer::check_sample(dir.path()).is_ok());
+
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|status| status.success());
+
+    if made {
+        let err = super::importer::check_sample(&fifo).unwrap_err();
+
+        assert!(matches!(err, Error::Stage { reason, .. } if reason.contains("regular file")));
+    }
+}
+
+#[test]
+fn an_importer_that_times_out_is_reported_as_one() {
+    let report = judge(&importer_run(124, "", None), &manifest(false));
+
+    assert_eq!(report.status, ImporterStatus::Failed);
+    assert!(report.reason.unwrap().contains("timed out"));
+}
+
+#[test]
+fn the_health_timeout_defaults_and_is_capped() {
+    let mut app = manifest(false);
+
+    assert_eq!(app.health_secs(), 120);
+
+    app.health_timeout_secs = Some(600);
+
+    assert!(app.validate().is_ok());
+    assert_eq!(app.health_secs(), 600);
+
+    for bad in [0, 601] {
+        app.health_timeout_secs = Some(bad);
+
+        assert!(app.validate().is_err());
+    }
 }

@@ -235,6 +235,8 @@ fn fixture() -> Fixture {
             headline: Headline {
                 matched: 5,
                 total: 6,
+                compared_match: 3,
+                spec_only_pass: 2,
                 unchecked: 2,
                 text: "5 of 6 behaviors match".to_owned(),
             },
@@ -290,6 +292,7 @@ fn fixture() -> Fixture {
             allowed_names: Vec::new(),
             allow_partial_leak_corpus: false,
             max_build_tokens: None,
+            max_original_requests: None,
         },
         completed: vec![
             Stage::Scout,

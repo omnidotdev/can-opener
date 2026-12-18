@@ -5,16 +5,13 @@ use std::time::Duration;
 use regex::Regex;
 use url::Url;
 
-use crate::stages::study::web_tools::NavGuard;
+use crate::stages::scenario::is_bodyless;
 
 /// Longest response read, in bytes
 const MAX_BODY: usize = 1024 * 1024;
 
 /// Per-request timeout
 const TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Most redirects followed, all on the app's own host
-const MAX_REDIRECTS: usize = 5;
 
 /// A request for the original
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,44 +44,26 @@ pub trait HttpClient: Send + Sync {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String>;
 }
 
-/// The production client: a 30 s timeout, and redirects followed only to the same host (and only
-/// when the guard, if any, allows the hop)
+/// The production client: a 30 s timeout and no redirects
+///
+/// A 3xx answer is reported as its status, so a spec that says "302" can be checked, and the
+/// client never leaves the page the guards approved (a hop could reach a path robots.txt or the
+/// path rules refuse)
 pub struct ReqwestHttp {
     client: reqwest::Client,
 }
 
 impl ReqwestHttp {
-    /// A client that follows redirects within `base`'s host
+    /// A client that follows no redirects
     ///
     /// # Errors
     ///
     /// Returns [`crate::Error::Http`] when the client cannot be built
-    pub fn new(base: &Url, guard: Option<NavGuard>) -> crate::Result<Self> {
-        let host = base.host_str().map(str::to_owned);
-        let port = base.port_or_known_default();
+    pub fn new() -> crate::Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(concat!("can-opener/", env!("CARGO_PKG_VERSION")))
             .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    return attempt.error("too many redirects");
-                }
-
-                let url = attempt.url();
-
-                if url.host_str().map(str::to_owned) != host || url.port_or_known_default() != port
-                {
-                    return attempt.error("redirect to another host");
-                }
-
-                if let Some(guard) = &guard
-                    && let Err(message) = guard.check(url)
-                {
-                    return attempt.error(message);
-                }
-
-                attempt.follow()
-            }))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         Ok(Self { client })
@@ -98,7 +77,10 @@ impl HttpClient for ReqwestHttp {
             .map_err(|_| "unsupported method".to_owned())?;
         let mut builder = self.client.request(method, request.url.clone());
 
-        if let Some(body) = &request.body {
+        // A GET or HEAD carries no body, the same as on the rebuild side
+        if let Some(body) = &request.body
+            && !is_bodyless(&request.method)
+        {
             builder = builder.json(body);
         }
 
@@ -126,8 +108,6 @@ impl HttpClient for ReqwestHttp {
 fn short_error(err: &reqwest::Error) -> String {
     if err.is_timeout() {
         "the request timed out".to_owned()
-    } else if err.is_redirect() {
-        "a redirect was refused".to_owned()
     } else if err.is_connect() {
         "the connection failed".to_owned()
     } else {

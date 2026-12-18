@@ -50,6 +50,7 @@ fn make_run(root: &Path) -> Run {
                 allowed_names: Vec::new(),
                 allow_partial_leak_corpus: false,
                 max_build_tokens: None,
+                max_original_requests: None,
             },
             completed: vec![Stage::Scout, Stage::Study, Stage::Filter],
             terms_version: TERMS_VERSION.to_owned(),
@@ -921,7 +922,7 @@ async fn usage_is_recorded_and_the_budget_spans_the_passes() {
     .await
     .unwrap_err();
 
-    assert!(matches!(err, Error::Stage { .. }), "{err}");
+    assert!(matches!(err, Error::BudgetExceeded { .. }), "{err}");
     assert!(err.to_string().contains("token budget"), "{err}");
     assert_eq!(state.torn.load(Ordering::SeqCst), 1);
 }

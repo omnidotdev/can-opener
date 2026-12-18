@@ -10,7 +10,7 @@ use super::{Failure, Outcome, Side};
 use crate::Result;
 use crate::sandbox::ExecResult;
 use crate::stages::build::manifest::{AppManifest, MANIFEST_FILE};
-use crate::stages::scenario::{Scenario, Step};
+use crate::stages::scenario::{Scenario, Step, is_bodyless};
 
 /// Bytes of test output kept for a fix task
 const TEST_OUTPUT_BYTES: usize = 3000;
@@ -129,7 +129,7 @@ fn requests(scenario: &Scenario) -> Vec<HostRequest> {
             } => Some(HostRequest {
                 method: method.clone(),
                 path: path.clone(),
-                body: body.clone(),
+                body: body.clone().filter(|_| !is_bodyless(method)),
                 expect_status: *expect_status,
                 expect_keys: expect_keys.clone(),
             }),
@@ -142,7 +142,20 @@ fn judge(scenario: &Scenario, run: &HttpRun, position: usize, manifest: &AppMani
     match run.state {
         HostState::NoCurl => {
             return skipped(
-                "the stack image has no curl, so the rebuild was not checked".to_owned(),
+                "the stack image has no HTTP client (curl, bun, node, python3, or wget), so the \
+                 rebuild was not checked"
+                    .to_owned(),
+            );
+        }
+        HostState::PortBusy => {
+            return fail(
+                0,
+                format!(
+                    "something already answers on port {} before the app starts, so the app \
+                     cannot bind it; free the port or pick another one in can-opener.json",
+                    manifest.port
+                ),
+                String::new(),
             );
         }
         HostState::Down => {
@@ -177,6 +190,13 @@ fn judge(scenario: &Scenario, run: &HttpRun, position: usize, manifest: &AppMani
             );
         };
 
+        if response.unsupported {
+            return skipped(format!(
+                "step {} was not checked: the stack image can only send GET requests (wget)",
+                index + 1
+            ));
+        }
+
         let message = if response.status == 0 {
             Some("the app did not answer".to_owned())
         } else if response.status != *expect_status {
@@ -200,7 +220,7 @@ fn judge(scenario: &Scenario, run: &HttpRun, position: usize, manifest: &AppMani
 
     Side {
         outcome: Outcome::Pass,
-        reason: None,
+        reason: scenario.dropped_body_note(),
         failure: None,
     }
 }

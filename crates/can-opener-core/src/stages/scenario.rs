@@ -54,6 +54,12 @@ pub struct Scenario {
 }
 
 /// One step of a scenario
+///
+/// Key checks (`expect_keys`) are textual: a key counts as present when the body holds `"key":`
+/// (the key in double quotes, optional whitespace, a colon), at any depth. This is a grep, not a
+/// JSON parse, so a key that only appears inside a string value, such as `"a \"id\": 1"`, also
+/// counts, and a key written another way (escaped, or in a non-JSON body) does not. Both sides
+/// use the same check so they agree
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
@@ -123,8 +129,8 @@ impl Scenario {
         self.steps.iter().any(Step::is_browser)
     }
 
-    /// Why the scenario must not run against the original, if so: it is marked rebuild-only, or
-    /// a step is not a GET request
+    /// Why the scenario must not run against the original, if so: it is marked rebuild-only, a
+    /// step is not a GET request, or a step fills in a field (which writes to the original)
     #[must_use]
     pub fn original_skip_reason(&self) -> Option<String> {
         if self.rebuild_only {
@@ -139,9 +145,38 @@ impl Scenario {
                     "step {} is a {method} request, which could change data on the original",
                     index + 1
                 )),
+                Step::Fill { .. } => Some(format!(
+                    "step {} fills in a field, which could write to the original",
+                    index + 1
+                )),
                 _ => None,
             })
     }
+
+    /// A note when a GET or HEAD step carries a body, which both sides drop
+    #[must_use]
+    pub fn dropped_body_note(&self) -> Option<String> {
+        self.steps
+            .iter()
+            .enumerate()
+            .find_map(|(index, step)| match step {
+                Step::Http {
+                    method,
+                    body: Some(_),
+                    ..
+                } if is_bodyless(method) => Some(format!(
+                    "step {} is a {method} request with a body; the body was not sent",
+                    index + 1
+                )),
+                _ => None,
+            })
+    }
+}
+
+/// Whether requests with `method` carry no body
+#[must_use]
+pub fn is_bodyless(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
 }
 
 fn id_pattern() -> &'static Regex {

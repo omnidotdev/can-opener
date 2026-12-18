@@ -367,6 +367,7 @@ mod tests {
                     allowed_names: Vec::new(),
                     allow_partial_leak_corpus: false,
                     max_build_tokens: None,
+                    max_original_requests: None,
                 },
                 completed: Vec::new(),
                 terms_version: TERMS_VERSION.to_owned(),

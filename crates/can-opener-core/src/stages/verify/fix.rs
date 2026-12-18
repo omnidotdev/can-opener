@@ -47,6 +47,8 @@ pub(super) enum Round {
     Done,
     /// The Build token budget ran out
     OutOfBudget,
+    /// The agent stopped early (turn limit, refusal, an unexpected stop); the note says why
+    Stopped(String),
 }
 
 /// A Build agent working on failures
@@ -93,7 +95,9 @@ impl<'a> Fixer<'a> {
     ///
     /// # Errors
     ///
-    /// Returns the agent's error, except a spent token budget, which is [`Round::OutOfBudget`]
+    /// Returns the agent's error, except a spent token budget ([`Round::OutOfBudget`]) and a
+    /// stage-level stop such as the turn limit or a refusal ([`Round::Stopped`]), which Verify
+    /// survives
     pub(super) async fn round(&mut self, task: &str) -> Result<Round> {
         match self.agent.continue_with(&mut self.conversation, task).await {
             Ok(outcome) => {
@@ -101,8 +105,9 @@ impl<'a> Fixer<'a> {
 
                 Ok(Round::Done)
             }
-            Err(crate::Error::Stage { reason, .. }) if reason.starts_with("token budget of") => {
-                Ok(Round::OutOfBudget)
+            Err(crate::Error::BudgetExceeded { .. }) => Ok(Round::OutOfBudget),
+            Err(err @ (crate::Error::Stage { .. } | crate::Error::Refusal { .. })) => {
+                Ok(Round::Stopped(format!("a fix round ended early: {err}")))
             }
             Err(err) => Err(err),
         }
