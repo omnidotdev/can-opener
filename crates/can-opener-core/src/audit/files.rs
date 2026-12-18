@@ -3,9 +3,14 @@
 //! The rebuild folder is written by a builder the audit does not trust, and the study folder
 //! holds fetched material, so neither is read through a symlink: entries are listed without
 //! following links, only regular files are read, and each file is opened with `O_NOFOLLOW`
+//!
+//! Skips are allowed on the original's side, where they are recorded. On the rebuild's side
+//! nothing is left out except the `.git` folder and the audit's own provenance file: a file
+//! that cannot be checked is recorded in the coverage and fails the audit
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use super::leak::{
     MAX_FILE_BYTES, MAX_LINE_BYTES, SNIFF_BYTES, excluded_dir, excluded_file, minifiable,
@@ -13,14 +18,26 @@ use super::leak::{
 use crate::Result;
 use crate::stages::build::tools::open_nofollow;
 
-/// Most bytes of text read from one tree
+/// Most bytes of text read from the original's tree
 pub const MAX_TREE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest text file read from the rebuild, in bytes
+pub const MAX_REBUILD_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Most bytes of text read from the rebuild's tree
+pub const MAX_REBUILD_TREE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Largest image read, in bytes
 pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Name of the provenance file the audit writes into the build folder; never read back
 pub const PROVENANCE_FILE: &str = "PROVENANCE.md";
+
+/// Example paths kept per skip class
+pub const MAX_EXAMPLES: usize = 10;
+
+/// Folders of installed dependencies and caches; a rebuild that holds one fails the audit
+pub const INSTALLED_DIRS: [&str; 4] = ["node_modules", ".venv", "__pycache__", "target"];
 
 /// Markers that say a file is generated
 const GENERATED_MARKERS: [&str; 4] = [
@@ -29,6 +46,174 @@ const GENERATED_MARKERS: [&str; 4] = [
     "do not edit",
     "auto-generated",
 ];
+
+/// Extensions of files read as text, beyond the source code families
+const TEXT_EXTENSIONS: [&str; 34] = [
+    "md",
+    "mdx",
+    "txt",
+    "rst",
+    "adoc",
+    "markdown",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "xml",
+    "json",
+    "yaml",
+    "yml",
+    "toml",
+    "po",
+    "properties",
+    "ftl",
+    "ini",
+    "cfg",
+    "conf",
+    "sql",
+    "graphql",
+    "gql",
+    "csv",
+    "tsv",
+    "env",
+    "lock",
+    "svg",
+    "map",
+    "tex",
+    "jsonc",
+];
+
+/// Whether `path` is named like a source or text file, so a rebuild file of this kind that cannot
+/// be read is a failure and not an opaque asset
+#[must_use]
+pub fn is_text_name(path: &str) -> bool {
+    if super::lex::family_of(path).is_some() {
+        return true;
+    }
+
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+
+    match name.rsplit_once('.') {
+        Some((_, ext)) => TEXT_EXTENSIONS.contains(&ext),
+        None => true,
+    }
+}
+
+/// Which side of the comparison a tree is
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The original's material: dependency and generated folders and machine-written files may
+    /// be left out, and every skip is recorded
+    Original,
+    /// The rebuild: only `.git` is left out, and every skip fails the audit
+    Rebuild,
+}
+
+/// Paths of one skip class: how many and up to [`MAX_EXAMPLES`] examples
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkipClass {
+    /// Files in the class
+    pub count: usize,
+    /// The first few paths
+    pub examples: Vec<String>,
+}
+
+impl SkipClass {
+    /// Add a path
+    pub fn add(&mut self, path: &str) {
+        self.count += 1;
+
+        if self.examples.len() < MAX_EXAMPLES {
+            self.examples.push(path.to_owned());
+        }
+    }
+}
+
+/// What the audit read, and left unread, on one side
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SideCoverage {
+    /// Regular files listed
+    pub files_seen: usize,
+    /// Files read as text
+    pub files_read: usize,
+    /// Text or image files over the size limit
+    pub too_large: SkipClass,
+    /// Files with a NUL byte
+    pub binary: SkipClass,
+    /// Files not read because the total size cap was reached
+    pub truncated_by_cap: SkipClass,
+    /// Symlinks and other entries that are not regular files, never read
+    pub symlink: SkipClass,
+    /// Files that could not be read
+    pub unreadable: SkipClass,
+    /// Images that could not be decoded
+    pub unreadable_image: SkipClass,
+    /// Text files that were not UTF-8 and were decoded lossily and checked
+    pub non_utf8_decoded_lossily: SkipClass,
+    /// Images too small or flat to hash (skipped, listed)
+    pub small_or_flat_image: SkipClass,
+    /// Images not read because the image budget ran out
+    pub image_budget_exhausted: SkipClass,
+    /// Original side only: lockfiles, minified bundles, and generated files left out
+    pub machine_written: SkipClass,
+    /// Original side: dependency and generated folders left out. Rebuild side: installed
+    /// dependency folders found (which fail the audit)
+    pub excluded_dirs: SkipClass,
+    /// Rebuild side: files that are not named like text or images and could not be read as text
+    /// (fonts, archives, media); not compared
+    pub opaque: SkipClass,
+}
+
+impl SideCoverage {
+    /// The failure lines for a rebuild side: one per skip class that is not allowed there
+    #[must_use]
+    pub fn rebuild_failures(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut line = |label: &str, class: &SkipClass, hint: &str| {
+            if class.count > 0 {
+                out.push(format!(
+                    "rebuild not fully checked: {} file(s) {label}{hint}, for example {}",
+                    class.count,
+                    class.examples.join(", ")
+                ));
+            }
+        };
+
+        line("over the size limit", &self.too_large, "");
+        line("with binary content in a text file", &self.binary, "");
+        line("beyond the total size cap", &self.truncated_by_cap, "");
+        line("that are symlinks or special files", &self.symlink, "");
+        line("that could not be read", &self.unreadable, "");
+        line(
+            "images that could not be decoded",
+            &self.unreadable_image,
+            "",
+        );
+        line(
+            "images not checked because the image budget ran out",
+            &self.image_budget_exhausted,
+            "",
+        );
+        line(
+            "installed dependency folders",
+            &self.excluded_dirs,
+            " (remove installed dependencies before auditing)",
+        );
+
+        out
+    }
+}
+
+/// Coverage of both sides
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Coverage {
+    /// The original's material
+    pub original: SideCoverage,
+    /// The rebuild
+    pub rebuild: SideCoverage,
+}
 
 /// A regular file found in a tree
 #[derive(Debug, Clone)]
@@ -46,40 +231,74 @@ pub struct Entry {
 pub struct Walked {
     /// Regular files outside the skipped folders, in path order
     pub files: Vec<Entry>,
-    /// Folders skipped by name (`node_modules`, `vendor`, ...)
-    pub skipped_dirs: usize,
-    /// Symlinks and other non-regular entries, never read
-    pub skipped_links: usize,
+    /// Folders skipped by name, relative to the root
+    pub skipped_dirs: Vec<String>,
+    /// Symlinks and other non-regular entries, never read, relative to the root
+    pub skipped_links: Vec<String>,
+}
+
+/// Whether the rebuild folder `entry` holds installed dependencies or caches
+fn installed_dir(entry: &ignore::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+
+    match name.as_str() {
+        "node_modules" | ".venv" | "__pycache__" => true,
+        "target" => entry
+            .path()
+            .parent()
+            .is_some_and(|parent| parent.join("Cargo.toml").is_file()),
+        _ => false,
+    }
 }
 
 /// List the regular files under `root`; a missing root is an empty tree
 ///
-/// Dependency and generated folders are skipped by the same rules as the leak check. Nothing is
+/// On the original's side dependency and generated folders are skipped by the same rules as the
+/// leak check. On the rebuild's side only `.git` is skipped, and folders of installed
+/// dependencies (`node_modules`, `.venv`, `__pycache__`, and `target` beside a `Cargo.toml`)
+/// are listed in [`Walked::skipped_dirs`] without being read, for the caller to fail. Nothing is
 /// followed
 ///
 /// # Errors
 ///
 /// Returns an I/O error when a folder cannot be read
-pub fn walk(root: &Path) -> Result<Walked> {
+pub fn walk(root: &Path, side: Side) -> Result<Walked> {
     let mut walked = Walked::default();
 
     if std::fs::symlink_metadata(root).is_err() {
         return Ok(walked);
     }
 
-    let skipped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = std::sync::Arc::clone(&skipped);
+    let skipped = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&skipped);
+    let base = root.to_path_buf();
     let builder = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
         .sort_by_file_path(Ord::cmp)
         .filter_entry(move |entry| {
-            let skip = entry.depth() > 0
-                && entry.file_type().is_some_and(|kind| kind.is_dir())
-                && excluded_dir(entry.file_name(), entry.depth());
+            if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                return true;
+            }
 
-            if skip {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let git = entry.file_name() == ".git";
+            let skip = match side {
+                Side::Original => excluded_dir(entry.file_name(), entry.depth()),
+                Side::Rebuild => git || installed_dir(entry),
+            };
+
+            // A rebuild's `.git` is the one folder left out without a record
+            if skip && !(side == Side::Rebuild && git) {
+                let rel = entry
+                    .path()
+                    .strip_prefix(&base)
+                    .unwrap_or_else(|_| entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(rel);
             }
 
             !skip
@@ -101,8 +320,15 @@ pub fn walk(root: &Path) -> Result<Walked> {
             continue;
         }
 
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or_else(|_| entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+
         if !kind.is_file() {
-            walked.skipped_links += 1;
+            walked.skipped_links.push(rel);
 
             continue;
         }
@@ -110,12 +336,6 @@ pub fn walk(root: &Path) -> Result<Walked> {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .unwrap_or_else(|_| entry.path())
-            .to_string_lossy()
-            .replace('\\', "/");
 
         if rel == PROVENANCE_FILE {
             continue;
@@ -128,9 +348,66 @@ pub fn walk(root: &Path) -> Result<Walked> {
         });
     }
 
-    walked.skipped_dirs = skipped.load(std::sync::atomic::Ordering::Relaxed);
+    walked.skipped_dirs.clone_from(
+        &skipped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    walked.skipped_dirs.sort();
 
     Ok(walked)
+}
+
+/// What reading one file gave
+#[derive(Debug, PartialEq, Eq)]
+pub enum Read {
+    /// Text, decoded lossily when `lossy`
+    Text {
+        /// The content
+        text: String,
+        /// Whether the bytes were not valid UTF-8
+        lossy: bool,
+    },
+    /// Over the size limit
+    TooLarge,
+    /// Binary content
+    Binary,
+    /// Could not be opened or read (a link swapped in, a vanished file)
+    Unreadable,
+}
+
+/// Read a file as text without following a symlink, up to `limit` bytes
+///
+/// With `sniff_only` a NUL byte counts as binary only in the first 8 KB (the original's side);
+/// otherwise anywhere in the file does
+#[must_use]
+pub fn read_file(entry: &Entry, limit: u64, sniff_only: bool) -> Read {
+    if entry.size > limit {
+        return Read::TooLarge;
+    }
+
+    let Some(bytes) = read_bytes(entry, limit) else {
+        // A file that grew past the limit after the listing is too large; any other failure is
+        // an unreadable file
+        return if std::fs::symlink_metadata(&entry.path).is_ok_and(|meta| meta.len() > limit) {
+            Read::TooLarge
+        } else {
+            Read::Unreadable
+        };
+    };
+    let window = if sniff_only { SNIFF_BYTES } else { bytes.len() };
+
+    if bytes.iter().take(window).any(|byte| *byte == 0) {
+        return Read::Binary;
+    }
+
+    match String::from_utf8(bytes) {
+        Ok(text) => Read::Text { text, lossy: false },
+        Err(err) => Read::Text {
+            text: String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            lossy: true,
+        },
+    }
 }
 
 /// Read a file as text without following a symlink
@@ -139,20 +416,10 @@ pub fn walk(root: &Path) -> Result<Walked> {
 /// that is not UTF-8 is decoded lossily
 #[must_use]
 pub fn read_text(entry: &Entry) -> Option<String> {
-    if entry.size > MAX_FILE_BYTES {
-        return None;
+    match read_file(entry, MAX_FILE_BYTES, true) {
+        Read::Text { text, .. } => Some(text),
+        _ => None,
     }
-
-    let bytes = read_bytes(entry, MAX_FILE_BYTES)?;
-
-    if bytes.iter().take(SNIFF_BYTES).any(|byte| *byte == 0) {
-        return None;
-    }
-
-    Some(match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
 }
 
 /// Read at most `limit` bytes of a file without following a symlink
@@ -171,7 +438,39 @@ pub fn read_bytes(entry: &Entry, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
+/// Hex SHA-256 of a file, read in chunks without following a symlink; a placeholder naming the
+/// size when the file cannot be read
+#[must_use]
+pub fn hash_entry(entry: &Entry) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+
+    let Ok(mut file) = open_nofollow(&entry.path) else {
+        return format!("unreadable-{}", entry.size);
+    };
+    let mut hasher = sha2::Sha256::new();
+    let mut chunk = vec![0_u8; 64 * 1024];
+
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&chunk[..read]),
+            Err(_) => return format!("unreadable-{}", entry.size),
+        }
+    }
+
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
 /// Whether source text is minified or generated, so a comparison would only see tooling output
+///
+/// Used on the original's side only
 #[must_use]
 pub fn machine_written(name: &str, text: &str) -> bool {
     if excluded_file(name.rsplit('/').next().unwrap_or(name)) {
@@ -187,47 +486,103 @@ pub fn machine_written(name: &str, text: &str) -> bool {
     GENERATED_MARKERS.iter().any(|marker| head.contains(marker))
 }
 
-/// Text files of a tree, `(relative path, text)`, up to [`MAX_TREE_BYTES`]
+/// The text files of a tree and what was left unread
+#[derive(Debug, Default)]
+pub struct Tree {
+    /// `(relative path, text)`
+    pub files: Vec<(String, String)>,
+    /// What was read and what was not
+    pub coverage: SideCoverage,
+}
+
+/// Text files of a tree
 ///
-/// With `skip_machine_written`, lockfiles, minified bundles, and generated files are left out
+/// The original's side leaves out lockfiles, minified bundles, and generated files, files over
+/// 2 MB, and binary files, and stops at 64 MB; every skip is recorded. The rebuild's side reads
+/// everything up to 8 MB per file and 128 MB in all, and every file it cannot read is recorded
+/// in a class that fails the audit
 ///
 /// # Errors
 ///
 /// Returns an I/O error when a folder cannot be read
-pub fn read_tree(root: &Path, skip_machine_written: bool) -> Result<Vec<(String, String)>> {
-    let walked = walk(root)?;
+pub fn read_tree(root: &Path, side: Side) -> Result<Tree> {
+    let walked = walk(root, side)?;
+    let original = side == Side::Original;
+    let (file_limit, tree_limit) = if original {
+        (MAX_FILE_BYTES, MAX_TREE_BYTES)
+    } else {
+        (MAX_REBUILD_FILE_BYTES, MAX_REBUILD_TREE_BYTES)
+    };
+    let mut tree = Tree::default();
+    let cov = &mut tree.coverage;
     let mut total = 0_usize;
-    let mut files = Vec::new();
+
+    cov.files_seen = walked.files.len() + walked.skipped_links.len();
+
+    for link in &walked.skipped_links {
+        cov.symlink.add(link);
+    }
+
+    for dir in &walked.skipped_dirs {
+        cov.excluded_dirs.add(dir);
+    }
 
     for entry in &walked.files {
-        if skip_machine_written && excluded_file(entry.rel.rsplit('/').next().unwrap_or(&entry.rel))
+        if original && excluded_file(entry.rel.rsplit('/').next().unwrap_or(&entry.rel)) {
+            cov.machine_written.add(&entry.rel);
+
+            continue;
+        }
+
+        // Raster images go through the image check, not the text check
+        if super::assets::is_image(&entry.rel) && !entry.rel.to_ascii_lowercase().ends_with(".svg")
         {
             continue;
         }
 
-        let Some(text) = read_text(entry) else {
-            continue;
-        };
+        if total > tree_limit {
+            cov.truncated_by_cap.add(&entry.rel);
 
-        if skip_machine_written && machine_written(&entry.rel, &text) {
             continue;
         }
 
-        total = total.saturating_add(text.len());
+        match read_file(entry, file_limit, original) {
+            Read::Text { text, lossy } => {
+                if original && machine_written(&entry.rel, &text) {
+                    cov.machine_written.add(&entry.rel);
 
-        if total > MAX_TREE_BYTES {
-            break;
+                    continue;
+                }
+
+                if lossy {
+                    cov.non_utf8_decoded_lossily.add(&entry.rel);
+                }
+
+                total = total.saturating_add(text.len());
+                cov.files_read += 1;
+                tree.files.push((entry.rel.clone(), text));
+            }
+            Read::Unreadable => cov.unreadable.add(&entry.rel),
+            Read::TooLarge if original => cov.too_large.add(&entry.rel),
+            Read::Binary if original => cov.binary.add(&entry.rel),
+            // Images are read by the image check; other files that are not named like text
+            // (fonts, archives, media) cannot be compared as text and are listed
+            Read::TooLarge | Read::Binary if !is_text_name(&entry.rel) => {
+                if !super::assets::is_image(&entry.rel) {
+                    cov.opaque.add(&entry.rel);
+                }
+            }
+            Read::TooLarge => cov.too_large.add(&entry.rel),
+            Read::Binary => cov.binary.add(&entry.rel),
         }
-
-        files.push((entry.rel.clone(), text));
     }
 
-    Ok(files)
+    Ok(tree)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{machine_written, read_text, read_tree, walk};
+    use super::{Side, machine_written, read_text, read_tree, walk};
 
     #[cfg(unix)]
     #[test]
@@ -244,11 +599,11 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(secret.path(), dir.path().join("linked-dir")).unwrap();
 
-        let walked = walk(dir.path()).unwrap();
+        let walked = walk(dir.path(), Side::Original).unwrap();
         let names: Vec<&str> = walked.files.iter().map(|file| file.rel.as_str()).collect();
 
         assert_eq!(names, ["a.txt"]);
-        assert_eq!(walked.skipped_links, 2);
+        assert_eq!(walked.skipped_links.len(), 2);
 
         // Even a listed entry that is swapped for a link before the read is refused
         let swapped = walked.files[0].clone();
@@ -260,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_folders_and_binaries_are_skipped() {
+    fn the_original_skips_dependency_folders_and_binaries_and_records_them() {
         let dir = tempfile::tempdir().unwrap();
 
         std::fs::create_dir_all(dir.path().join("node_modules/x")).unwrap();
@@ -268,11 +623,105 @@ mod tests {
         std::fs::write(dir.path().join("node_modules/x/i.js"), "a").unwrap();
         std::fs::write(dir.path().join("src/m.js"), "b").unwrap();
         std::fs::write(dir.path().join("src/bin.dat"), [0_u8, 1, 2]).unwrap();
+        std::fs::write(dir.path().join("yarn.lock"), "x").unwrap();
         std::fs::write(dir.path().join("PROVENANCE.md"), "x").unwrap();
 
-        let files = read_tree(dir.path(), true).unwrap();
+        let tree = read_tree(dir.path(), Side::Original).unwrap();
 
-        assert_eq!(files, [("src/m.js".to_owned(), "b".to_owned())]);
+        assert_eq!(tree.files, [("src/m.js".to_owned(), "b".to_owned())]);
+        assert_eq!(tree.coverage.excluded_dirs.examples, ["node_modules"]);
+        assert_eq!(tree.coverage.binary.examples, ["src/bin.dat"]);
+        assert_eq!(tree.coverage.machine_written.examples, ["yarn.lock"]);
+    }
+
+    #[test]
+    fn the_rebuild_is_read_whole_except_git() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for folder in ["vendor", "dist", "build", "target", ".git"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("f.js"), "x").unwrap();
+        }
+
+        std::fs::write(dir.path().join("a.min.js"), "y").unwrap();
+        std::fs::write(dir.path().join("yarn.lock"), "z").unwrap();
+        std::fs::write(dir.path().join("PROVENANCE.md"), "x").unwrap();
+
+        let tree = read_tree(dir.path(), Side::Rebuild).unwrap();
+        let names: Vec<&str> = tree.files.iter().map(|(path, _)| path.as_str()).collect();
+
+        assert_eq!(
+            names,
+            [
+                "a.min.js",
+                "build/f.js",
+                "dist/f.js",
+                "target/f.js",
+                "vendor/f.js",
+                "yarn.lock"
+            ]
+        );
+        assert_eq!(tree.coverage.rebuild_failures(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn installed_dependency_folders_in_the_rebuild_are_listed_and_fail() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for folder in [
+            "node_modules/x",
+            ".venv/lib",
+            "pkg/__pycache__",
+            "sub/target",
+        ] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+
+        std::fs::write(dir.path().join("sub/Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.path().join("node_modules/x/i.js"), "a").unwrap();
+
+        let tree = read_tree(dir.path(), Side::Rebuild).unwrap();
+        let failures = tree.coverage.rebuild_failures();
+
+        assert_eq!(tree.coverage.excluded_dirs.count, 4);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("remove installed dependencies"));
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].0, "sub/Cargo.toml");
+    }
+
+    #[test]
+    fn rebuild_files_that_cannot_be_read_as_text_fail_by_class() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A NUL deep inside a text file, past the 8 KB the original's sniff looks at
+        let mut hidden = "a".repeat(20_000).into_bytes();
+
+        hidden.push(0);
+        std::fs::write(dir.path().join("copy.js"), &hidden).unwrap();
+        std::fs::write(dir.path().join("font.woff2"), [0_u8, 1, 2]).unwrap();
+        std::fs::write(
+            dir.path().join("big.json"),
+            vec![b'a'; usize::try_from(super::MAX_REBUILD_FILE_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("latin.txt"), [b'c', b'a', b'f', 0xe9]).unwrap();
+
+        let tree = read_tree(dir.path(), Side::Rebuild).unwrap();
+        let cov = &tree.coverage;
+
+        assert_eq!(cov.binary.examples, ["copy.js"]);
+        assert_eq!(cov.too_large.examples, ["big.json"]);
+        assert_eq!(cov.opaque.examples, ["font.woff2"]);
+        assert_eq!(cov.non_utf8_decoded_lossily.examples, ["latin.txt"]);
+        assert_eq!(tree.files.len(), 1);
+
+        let failures = cov.rebuild_failures().join("\n");
+
+        assert!(failures.contains("binary content"), "{failures}");
+        assert!(failures.contains("size limit"), "{failures}");
+        assert!(!failures.contains("latin"), "{failures}");
+        assert!(!failures.contains("font"), "{failures}");
     }
 
     #[test]

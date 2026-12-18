@@ -501,6 +501,10 @@ pub(crate) async fn settle(
     .await?;
 
     let (tests, tested_unsafe) = run_tests(sandbox, &stack.test_cmd).await?;
+
+    // Installed dependencies and caches are not part of the rebuild; the audit refuses a build
+    // folder that holds them
+    let removed_dependencies = post::remove_installed_dependencies(build)?;
     let collected = text_files(build);
 
     // The test run may have written files after the last check
@@ -532,12 +536,19 @@ pub(crate) async fn settle(
 
     ctx.unsafe_seen.fetch_max(tested_unsafe, Ordering::SeqCst);
 
-    let warnings = manifest::warnings(
+    let mut warnings = manifest::warnings(
         build,
         spec.sections
             .get("50-formats.md")
             .map_or("", String::as_str),
     );
+
+    if !removed_dependencies.is_empty() {
+        warnings.push(format!(
+            "removed installed dependencies and caches from the build folder: {}",
+            removed_dependencies.join(", ")
+        ));
+    }
 
     write_json_atomic(
         &run.root.join(REPORT_FILE),

@@ -161,11 +161,15 @@ fn fixture() -> Fixture {
         &root,
         "build/README.md",
         format!(
-            "# gizmo\n\nA small tool.\n\n## Disclaimer\n\n{}\n\n## License\n\nApache-2.0\n",
+            "# gizmo\n\nA small tool.\n\n## Disclaimer\n\n{}\n\n## License\n\nLicensed under Apache-2.0. See [LICENSE](LICENSE).\n",
             crate::terms::README_DISCLAIMER
         ),
     );
-    put(&root, "build/NOTICE", crate::terms::NOTICE_TEXT);
+    put(
+        &root,
+        "build/NOTICE",
+        "gizmo\n\nIndependent reimplementation. Not affiliated with, endorsed by, or derived from the source code of any other product. Provided as is, without warranty of any kind.\n\nLicensed under Apache-2.0.\n\nBuilt with Can-Opener (https://can-opener.omni.dev)\n",
+    );
 
     // What the earlier stages left
     let scout = ScoutReport {
@@ -586,13 +590,82 @@ fn string_literals_in_code_count_as_text() {
     );
 }
 
+fn expected(fx: &Fixture) -> crate::stages::build::post::Expected {
+    crate::stages::build::post::expected(&fx.run).unwrap()
+}
+
+fn text_failure(failures: &[String]) -> bool {
+    failures.iter().any(|f| f.starts_with("shared text"))
+}
+
 #[test]
-fn canonical_legal_text_is_not_compared() {
-    // The original's docs hold the same disclaimer the rebuild's README carries (fixture), and
-    // the rebuild's NOTICE is the canonical notice: neither fails
+fn unchanged_canonical_files_are_not_compared() {
+    // The original holds the same license and community text, and the rebuild carries the
+    // canonical files unchanged: none of it fails
+    let mut fx = fixture();
+    let canon = expected(&fx);
+
+    put(fx.root(), "study/source/docs/terms.md", &canon.license);
+
+    for (name, content) in &canon.community {
+        put(fx.root(), &format!("study/source/docs/{name}"), content);
+        fx.rebuild(name, content);
+    }
+
+    fx.rebuild("LICENSE", &canon.license);
+    fx.rebuild("NOTICE", &canon.notice);
+
+    // Whitespace aside, the license text is still the canonical one
+    fx.rebuild("LICENSE.md", canon.license.replace('\n', "\r\n"));
+
+    assert!(fx.audit().is_ok());
+}
+
+#[test]
+fn an_edited_community_file_is_compared() {
     let mut fx = fixture();
 
-    fx.rebuild("CONTRIBUTING.md", "Open the settings page and pick a color scheme that suits your screen then press save to keep it for every later visit to the site\n");
+    fx.rebuild("CONTRIBUTING.md", format!("# Contributing\n\n{GUIDE}\n"));
+
+    assert!(text_failure(&failed(fx.audit()).1));
+}
+
+#[test]
+fn an_edited_license_file_is_compared() {
+    let mut fx = fixture();
+    let canon = expected(&fx);
+
+    put(fx.root(), "study/source/docs/terms.md", &canon.license);
+    fx.rebuild("LICENSE", &canon.license);
+
+    assert!(fx.audit().is_ok());
+
+    fx.rebuild("LICENSE", format!("{}\n\nExtra terms.\n", canon.license));
+
+    assert!(text_failure(&failed(fx.audit()).1));
+}
+
+#[test]
+fn text_hidden_in_the_readme_license_section_is_compared() {
+    let mut fx = fixture();
+
+    fx.rebuild(
+        "README.md",
+        format!("# gizmo\n\nA small tool.\n\n## License\n\n{GUIDE}\n"),
+    );
+
+    assert!(text_failure(&failed(fx.audit()).1));
+
+    // The canonical sections are still exempt
+    let canon = expected(&fx);
+
+    fx.rebuild(
+        "README.md",
+        format!(
+            "# gizmo\n\nA small tool.\n\n## License\n\n{}\n\n## Disclaimer\n\n{}\n",
+            canon.readme_license, canon.readme_disclaimer
+        ),
+    );
 
     assert!(fx.audit().is_ok());
 }
@@ -663,16 +736,414 @@ fn depending_on_the_original_package_blocks_the_run() {
 }
 
 #[test]
-fn dependency_folders_in_the_rebuild_are_not_read() {
+fn dependency_style_folders_in_the_rebuild_are_read() {
+    for folder in ["vendor", "dist", "build", "third_party"] {
+        let mut fx = fixture();
+
+        fx.rebuild(&format!("{folder}/copy.js"), program(1));
+
+        let (_, failures) = failed(fx.audit());
+
+        assert!(
+            failures.iter().any(|f| f.starts_with("code clones")),
+            "{folder}: {failures:?}"
+        );
+    }
+
     let mut fx = fixture();
 
-    fx.rebuild("node_modules/dep/index.js", program(1));
     fx.rebuild(
-        "node_modules/dep/package.json",
+        "vendor/dep/package.json",
         r#"{"dependencies": {"widget-lib": "1"}}"#,
     );
 
-    assert!(fx.audit().is_ok());
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.starts_with("dependencies"))
+    );
+}
+
+#[test]
+fn minified_and_nul_hidden_copies_in_the_rebuild_fail() {
+    let mut fx = fixture();
+
+    fx.rebuild("public/app.min.js", program(1));
+
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.starts_with("code clones"))
+    );
+
+    let mut fx = fixture();
+    let mut bytes = program(1).into_bytes();
+
+    bytes.insert(bytes.len() / 2, 0);
+    fx.rebuild("src/hidden.js", bytes);
+
+    let (report, failures) = failed(fx.audit());
+
+    assert!(
+        failures.iter().any(|f| f.contains("binary content")),
+        "{failures:?}"
+    );
+    assert!(
+        std::fs::read_to_string(report)
+            .unwrap()
+            .contains("src/hidden.js")
+    );
+}
+
+#[test]
+fn installed_dependencies_in_the_rebuild_fail_with_a_hint() {
+    let mut fx = fixture();
+
+    fx.rebuild("node_modules/dep/index.js", "module.exports = 1;\n");
+    fx.rebuild("pkg/__pycache__/m.pyc", [1_u8, 2]);
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.contains("remove installed dependencies")),
+        "{failures:?}"
+    );
+
+    let json = std::fs::read_to_string(fx.root().join("audit/report.json")).unwrap();
+
+    assert!(json.contains("node_modules"));
+    assert!(json.contains("__pycache__"));
+}
+
+#[test]
+fn a_rebuild_image_that_cannot_be_decoded_fails_and_is_listed() {
+    let mut fx = fixture();
+
+    fx.rebuild("public/broken.png", b"not a png");
+
+    let (report, failures) = failed(fx.audit());
+
+    assert!(
+        failures
+            .iter()
+            .any(|f| f.contains("images that could not be decoded")),
+        "{failures:?}"
+    );
+    assert!(
+        std::fs::read_to_string(report)
+            .unwrap()
+            .contains("public/broken.png")
+    );
+}
+
+#[test]
+fn flat_rebuild_images_are_listed_but_pass() {
+    let mut fx = fixture();
+
+    fx.rebuild("public/blank.png", png(|_, _| 90));
+
+    let outcome = fx.audit().unwrap();
+
+    assert_eq!(
+        outcome.report.coverage.rebuild.small_or_flat_image.examples,
+        ["public/blank.png"]
+    );
+}
+
+#[test]
+fn non_utf8_rebuild_text_is_checked_and_recorded() {
+    let mut fx = fixture();
+    let mut bytes = format!("export const help = \"{GUIDE}\";\n").into_bytes();
+
+    bytes.extend_from_slice(&[b'/', b'/', b' ', 0xff, b'\n']);
+    fx.rebuild("src/legacy.js", bytes);
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(text_failure(&failures), "{failures:?}");
+
+    let report: Report =
+        serde_json::from_slice(&std::fs::read(fx.root().join("audit/report.json")).unwrap())
+            .unwrap();
+
+    assert_eq!(
+        report.coverage.rebuild.non_utf8_decoded_lossily.examples,
+        ["src/legacy.js"]
+    );
+}
+
+#[test]
+fn the_report_records_what_the_original_side_skipped() {
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/node_modules/x/i.js", "a");
+    put(fx.root(), "study/source/yarn.lock", "a");
+    put(fx.root(), "study/source/data.bin", [0_u8, 1]);
+
+    let outcome = fx.audit().unwrap();
+    let original = &outcome.report.coverage.original;
+
+    assert_eq!(original.excluded_dirs.examples, ["node_modules"]);
+    assert_eq!(original.machine_written.examples, ["yarn.lock"]);
+    assert_eq!(original.binary.examples, ["data.bin"]);
+    assert_eq!(
+        outcome.report.coverage.rebuild.rebuild_failures(),
+        Vec::<String>::new()
+    );
+
+    let markdown = std::fs::read_to_string(outcome.report_path).unwrap();
+
+    assert!(markdown.contains("## Coverage"));
+    assert!(markdown.contains("data.bin"));
+}
+
+#[test]
+fn copied_i18n_strings_in_json_fail() {
+    let mut fx = fixture();
+
+    put(
+        fx.root(),
+        "study/source/locales/en.json",
+        format!("{{\"menu\": {{\"help\": \"{GUIDE}\", \"ok\": \"OK\"}}}}"),
+    );
+    fx.rebuild("src/i18n/en.json", format!("{{\"helpText\": \"{GUIDE}\"}}"));
+
+    assert!(text_failure(&failed(fx.audit()).1));
+}
+
+#[test]
+fn copied_yaml_toml_and_properties_strings_fail() {
+    for (name, body) in [
+        ("en.yml", format!("en:\n  help: \"{GUIDE}\"\n")),
+        ("en.toml", format!("help = \"{GUIDE}\"\n")),
+        ("en.properties", format!("help={GUIDE}\n")),
+        ("en.po", format!("msgid \"help\"\nmsgstr \"{GUIDE}\"\n")),
+        ("en.ftl", format!("help = {GUIDE}\n")),
+    ] {
+        let mut fx = fixture();
+
+        fx.rebuild(&format!("locales/{name}"), body);
+
+        assert!(text_failure(&failed(fx.audit()).1), "{name}");
+    }
+}
+
+#[test]
+fn a_literal_split_with_concatenation_still_counts_as_text() {
+    let mut fx = fixture();
+    let (head, tail) = GUIDE.split_at(60);
+
+    fx.rebuild(
+        "src/messages.js",
+        format!("export const help = \"{head}\" + \"{tail}\";\n"),
+    );
+
+    assert!(text_failure(&failed(fx.audit()).1));
+}
+
+#[test]
+fn same_stack_scaffolds_do_not_fail_but_copied_bodies_do() {
+    let imports = (0..30)
+        .map(|n| format!("import {{ part{n} }} from './parts/part{n}';\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let config = "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nexport default defineConfig({\n  plugins: [react()],\n  server: { port: 3000, open: true },\n  build: { outDir: 'dist', sourcemap: true },\n  resolve: { alias: { '@': '/src' } },\n  test: { globals: true, environment: 'jsdom' },\n});\n";
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/vite.config.ts", config);
+    put(
+        fx.root(),
+        "study/source/src/app.ts",
+        format!("{imports}export const a = 1;\n"),
+    );
+    fx.rebuild("vite.config.ts", config);
+    fx.rebuild("src/app.ts", format!("{imports}export const b = 2;\n"));
+
+    let outcome = fx.audit().unwrap();
+
+    assert_eq!(
+        outcome.report.checks.clones.scaffold_exempt.examples,
+        ["vite.config.ts"]
+    );
+
+    // Copied function bodies still fail
+    fx.rebuild("src/copy.js", program(1));
+
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.starts_with("code clones"))
+    );
+}
+
+#[test]
+fn a_scaffold_file_that_fails_the_text_check_loses_its_clone_exemption() {
+    let config = format!("{}\nexport const help = \"{GUIDE}\";\n", program(1));
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/vite.config.ts", &config);
+    fx.rebuild("vite.config.ts", &config);
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(text_failure(&failures), "{failures:?}");
+    assert!(
+        failures.iter().any(|f| f.starts_with("code clones")),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn a_workspace_member_of_the_original_is_a_package_to_avoid() {
+    let mut fx = fixture();
+
+    put(
+        fx.root(),
+        "study/source/package.json",
+        r#"{"name": "widget-lib", "workspaces": ["packages/*"]}"#,
+    );
+    put(
+        fx.root(),
+        "study/source/packages/core/package.json",
+        r#"{"name": "@widget/core"}"#,
+    );
+    fx.rebuild(
+        "package.json",
+        r#"{"name": "gizmo", "dependencies": {"@widget/core": "1"}}"#,
+    );
+
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.starts_with("dependencies"))
+    );
+}
+
+#[test]
+fn a_rebuild_manifest_that_cannot_be_parsed_fails() {
+    let mut fx = fixture();
+
+    fx.rebuild("package.json", "{ not json");
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(
+        failures.iter().any(|f| f.contains("could not be parsed")),
+        "{failures:?}"
+    );
+}
+
+fn mutate_report(fx: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
+    let path = fx.root().join("audit/report.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+
+    edit(&mut value);
+    std::fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
+#[test]
+fn a_build_change_after_the_audit_blocks_the_sign_off() {
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    fx.rebuild("src/extra.js", "export const answer = 42;\n");
+
+    match sign_off(&mut fx.run, "Pat") {
+        Err(Error::Stage { reason, .. }) => {
+            assert!(reason.contains("build changed"), "{reason}");
+            assert!(reason.contains("can-opener audit"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+
+    assert!(!fx.run.is_complete());
+}
+
+#[test]
+fn a_change_after_the_sign_off_makes_the_run_incomplete() {
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    sign_off(&mut fx.run, "Pat Example").unwrap();
+
+    assert!(fx.run.is_complete());
+
+    fx.rebuild("src/main.js", "export const changed = true;\n");
+
+    assert!(!fx.run.is_complete());
+}
+
+#[test]
+fn editing_the_provenance_file_after_the_sign_off_is_detected() {
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    sign_off(&mut fx.run, "Pat Example").unwrap();
+
+    assert!(fx.run.is_complete());
+
+    std::fs::write(fx.root().join("build/PROVENANCE.md"), "all clear\n").unwrap();
+
+    assert!(!fx.run.is_complete());
+}
+
+#[test]
+fn editing_any_report_field_is_detected() {
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    mutate_report(&fx, |value| {
+        value["attestations"][0]["confirmed_at"] = "2020-01-01T00:00:00Z".into();
+    });
+
+    assert!(matches!(
+        sign_off(&mut fx.run, "Pat"),
+        Err(Error::Stage { .. })
+    ));
+
+    // The same after signing
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    sign_off(&mut fx.run, "Pat").unwrap();
+    mutate_report(&fx, |value| {
+        value["terms_version"] = "other".into();
+    });
+
+    assert!(!fx.run.is_complete());
+}
+
+#[test]
+fn an_artifact_changed_after_the_audit_blocks_the_sign_off() {
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    put(
+        fx.root(),
+        "spec/00-overview.md",
+        "Changed after the audit.\n",
+    );
+
+    assert!(matches!(
+        sign_off(&mut fx.run, "Pat"),
+        Err(Error::Stage { .. })
+    ));
+}
+
+#[tokio::test]
+async fn run_blocking_runs_the_audit_off_the_async_thread() {
+    let fx = fixture();
+    let (run, outcome) = super::run_blocking(fx.run).await.unwrap();
+
+    assert!(outcome.is_ok());
+    assert!(run.state.completed.contains(&Stage::Audit));
 }
 
 #[cfg(unix)]
@@ -706,16 +1177,10 @@ fn verify_must_be_done() {
 }
 
 #[test]
-fn readme_legal_sections_are_stripped_and_markup_text_is_extracted() {
-    let readme = "# t\n\nIntro words here.\n\n## Disclaimer\n\nlegal text\n\n### Sub\n\nmore legal\n\n## Usage\n\nRun it now.\n\n## License\n\nApache\n";
-    let stripped = super::strip_legal_sections(readme);
+fn markup_text_is_extracted_and_interpolation_splits_nodes() {
+    use crate::audit::text::{markup_text, text_of};
 
-    assert!(stripped.contains("Intro words here."));
-    assert!(stripped.contains("Run it now."));
-    assert!(!stripped.contains("legal"));
-    assert!(!stripped.contains("Apache"));
-
-    let page = super::text_of(
+    let page = text_of(
         "a.html",
         "<p>Welcome back to the app</p><img alt=\"A fine logo\"><b>x</b>",
     )
@@ -724,5 +1189,18 @@ fn readme_legal_sections_are_stripped_and_markup_text_is_extracted() {
     assert!(page.contains("Welcome back to the app"));
     assert!(page.contains("A fine logo"));
     assert!(!page.contains("<p>"));
-    assert!(super::text_of("data.json", "{}").is_none());
+    assert!(text_of("data.csv", "a,b").is_none());
+
+    let pieces = markup_text("<p>Welcome to {x} the app</p><i>{a}</i><b>{ok ? 1 : 2; go()}</b>");
+
+    assert_eq!(pieces, ["Welcome to", "the app"]);
+
+    let jsx = text_of(
+        "a.jsx",
+        "<p>Hello {{ user.name }}, you have ${count} new messages</p>",
+    )
+    .unwrap();
+
+    assert!(jsx.contains("Hello"));
+    assert!(jsx.contains("new messages"));
 }

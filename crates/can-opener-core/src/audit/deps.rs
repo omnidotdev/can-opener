@@ -6,7 +6,7 @@
 //! with runs of `-`, `_`, and `.` equal, and Go module paths by prefix
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Manifest file names read in the rebuild
 pub const MANIFESTS: [&str; 4] = ["package.json", "Cargo.toml", "pyproject.toml", "go.mod"];
@@ -33,13 +33,17 @@ pub struct DependencyReport {
     pub dependencies_checked: usize,
     /// Dependencies on the original's packages
     pub hits: Vec<DependencyHit>,
+    /// Rebuild manifests that were found but could not be parsed, so their dependencies are
+    /// unknown (this fails the check)
+    #[serde(default)]
+    pub unreadable: Vec<String>,
 }
 
 impl DependencyReport {
     /// Whether the dependency check passed
     #[must_use]
     pub const fn passed(&self) -> bool {
-        self.hits.is_empty()
+        self.hits.is_empty() && self.unreadable.is_empty()
     }
 }
 
@@ -83,10 +87,24 @@ fn normalize(registry: Registry, name: &str) -> String {
     }
 }
 
-/// Packages the original publishes under, from the manifests at the root of its source
+/// Packages the original publishes under, from the manifests at the root of its source and from
+/// its workspace members (npm, bun, and pnpm workspaces, Cargo workspace members, and `go.work`
+/// modules)
 #[must_use]
 pub fn original_packages(source: &Path) -> BTreeSet<Package> {
     let mut found = BTreeSet::new();
+
+    manifest_packages(source, &mut found);
+
+    for member in workspace_members(source) {
+        manifest_packages(&member, &mut found);
+    }
+
+    found
+}
+
+/// The packages named by the manifests directly in `dir`
+fn manifest_packages(dir: &Path, found: &mut BTreeSet<Package>) {
     let mut add = |registry, name: &str| {
         let normal = normalize(registry, name);
 
@@ -95,14 +113,14 @@ pub fn original_packages(source: &Path) -> BTreeSet<Package> {
         }
     };
 
-    if let Some(text) = super::leak::read_small(&source.join("package.json"))
+    if let Some(text) = super::leak::read_small(&dir.join("package.json"))
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
         && let Some(name) = value["name"].as_str()
     {
         add(Registry::Npm, name);
     }
 
-    if let Some(table) = read_toml(&source.join("Cargo.toml"))
+    if let Some(table) = read_toml(&dir.join("Cargo.toml"))
         && let Some(name) = table
             .get("package")
             .and_then(|package| package.get("name"))
@@ -111,7 +129,7 @@ pub fn original_packages(source: &Path) -> BTreeSet<Package> {
         add(Registry::Crates, name);
     }
 
-    if let Some(table) = read_toml(&source.join("pyproject.toml")) {
+    if let Some(table) = read_toml(&dir.join("pyproject.toml")) {
         let project = table.get("project").and_then(|project| project.get("name"));
         let poetry = table
             .get("tool")
@@ -127,13 +145,199 @@ pub fn original_packages(source: &Path) -> BTreeSet<Package> {
         }
     }
 
-    if let Some(text) = super::leak::read_small(&source.join("go.mod"))
+    if let Some(text) = super::leak::read_small(&dir.join("go.mod"))
         && let Some(module) = go_module(&text)
     {
         add(Registry::Go, &module);
     }
+}
 
-    found
+/// Most workspace member folders read
+const MAX_MEMBERS: usize = 2000;
+
+/// The member folders the root manifests of `source` list
+fn workspace_members(source: &Path) -> Vec<PathBuf> {
+    let mut patterns: Vec<String> = Vec::new();
+
+    if let Some(text) = super::leak::read_small(&source.join("package.json"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        let list = value["workspaces"]
+            .as_array()
+            .or_else(|| value["workspaces"]["packages"].as_array());
+
+        patterns.extend(
+            list.into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .map(str::to_owned),
+        );
+    }
+
+    if let Some(text) = super::leak::read_small(&source.join("pnpm-workspace.yaml"))
+        && let Ok(value) = serde_norway::from_str::<serde_json::Value>(&text)
+    {
+        patterns.extend(
+            value["packages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .map(str::to_owned),
+        );
+    }
+
+    if let Some(table) = read_toml(&source.join("Cargo.toml")) {
+        patterns.extend(
+            table
+                .get("workspace")
+                .and_then(|workspace| workspace.get("members"))
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+
+    if let Some(text) = super::leak::read_small(&source.join("go.work")) {
+        patterns.extend(go_work_uses(&text));
+    }
+
+    let mut members = BTreeSet::new();
+
+    for pattern in patterns.iter().filter(|pattern| !pattern.starts_with('!')) {
+        for dir in expand(source, pattern.trim_start_matches("./")) {
+            if members.len() >= MAX_MEMBERS {
+                break;
+            }
+
+            members.insert(dir);
+        }
+    }
+
+    members.into_iter().collect()
+}
+
+/// The directories of the `use` directives in a `go.work` file
+fn go_work_uses(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+
+        if line.starts_with("use (") || line == "use(" {
+            in_block = true;
+        } else if in_block && line == ")" {
+            in_block = false;
+        } else if in_block {
+            out.extend(
+                line.split_whitespace()
+                    .next()
+                    .map(|d| d.trim_matches('"').to_owned()),
+            );
+        } else if let Some(dir) = line.strip_prefix("use ") {
+            out.extend(
+                dir.split_whitespace()
+                    .next()
+                    .map(|d| d.trim_matches('"').to_owned()),
+            );
+        }
+    }
+
+    out
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any run of characters and `?` any one
+fn wildcard(pattern: &[char], name: &[char]) -> bool {
+    match (pattern.first(), name.first()) {
+        (None, None) => true,
+        (Some('*'), _) => {
+            wildcard(&pattern[1..], name) || (!name.is_empty() && wildcard(pattern, &name[1..]))
+        }
+        (Some('?'), Some(_)) => wildcard(&pattern[1..], &name[1..]),
+        (Some(a), Some(b)) if a == b => wildcard(&pattern[1..], &name[1..]),
+        _ => false,
+    }
+}
+
+/// Sub-folders of `dir` (links are not followed; dependency and metadata folders are skipped)
+fn child_dirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !matches!(
+                    entry.file_name().to_str(),
+                    Some("node_modules" | ".git" | "target")
+                )
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The folders under `root` that a workspace glob names (`packages/*`, `crates/**`, `apps/web`)
+fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut current = vec![root.to_path_buf()];
+
+    for segment in pattern
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+    {
+        let mut next = Vec::new();
+
+        if segment == "**" {
+            // Every folder below, to a depth that covers real layouts
+            let mut layer = current.clone();
+
+            next.extend(current.iter().cloned());
+
+            for _ in 0..6 {
+                layer = layer.iter().flat_map(|dir| child_dirs(dir)).collect();
+                next.extend(layer.iter().cloned());
+
+                if next.len() > MAX_MEMBERS {
+                    break;
+                }
+            }
+        } else if segment.contains(['*', '?']) {
+            let pattern: Vec<char> = segment.chars().collect();
+
+            for dir in &current {
+                for child in child_dirs(dir) {
+                    let name: Vec<char> = child
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("")
+                        .chars()
+                        .collect();
+
+                    if wildcard(&pattern, &name) {
+                        next.push(child);
+                    }
+                }
+            }
+        } else {
+            for dir in &current {
+                let child = dir.join(segment);
+
+                if std::fs::symlink_metadata(&child).is_ok_and(|meta| meta.is_dir()) {
+                    next.push(child);
+                }
+            }
+        }
+
+        current = next;
+    }
+
+    current.retain(|dir| dir != root);
+
+    current
 }
 
 fn read_toml(path: &Path) -> Option<toml::Table> {
@@ -147,21 +351,23 @@ fn go_module(text: &str) -> Option<String> {
         .map(|module| module.trim().trim_matches('"').to_owned())
 }
 
-/// Dependencies a manifest declares: `(registry, name as written)`
-fn declared(name: &str, text: &str) -> Vec<(Registry, String)> {
+/// Dependencies a manifest declares: `(registry, name as written)`; `None` when the manifest
+/// does not parse
+fn declared(name: &str, text: &str) -> Option<Vec<(Registry, String)>> {
     let file = name.rsplit('/').next().unwrap_or(name);
 
     match file {
         "package.json" => npm_dependencies(text),
         "Cargo.toml" => cargo_dependencies(text),
         "pyproject.toml" => pyproject_dependencies(text),
-        "go.mod" => go_dependencies(text),
-        _ if is_requirements(file) => text
-            .lines()
-            .filter_map(requirement_name)
-            .map(|name| (Registry::Pypi, name))
-            .collect(),
-        _ => Vec::new(),
+        "go.mod" => Some(go_dependencies(text)),
+        _ if is_requirements(file) => Some(
+            text.lines()
+                .filter_map(requirement_name)
+                .map(|name| (Registry::Pypi, name))
+                .collect(),
+        ),
+        _ => Some(Vec::new()),
     }
 }
 
@@ -172,10 +378,8 @@ fn is_requirements(file: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
 }
 
-fn npm_dependencies(text: &str) -> Vec<(Registry, String)> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return Vec::new();
-    };
+fn npm_dependencies(text: &str) -> Option<Vec<(Registry, String)>> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     let mut out = Vec::new();
 
     for section in [
@@ -203,7 +407,7 @@ fn npm_dependencies(text: &str) -> Vec<(Registry, String)> {
         }
     }
 
-    out
+    Some(out)
 }
 
 fn collect_cargo(value: &toml::Value, out: &mut Vec<(Registry, String)>) {
@@ -231,16 +435,14 @@ fn collect_cargo(value: &toml::Value, out: &mut Vec<(Registry, String)>) {
     }
 }
 
-fn cargo_dependencies(text: &str) -> Vec<(Registry, String)> {
-    let Ok(table) = toml::from_str::<toml::Table>(text) else {
-        return Vec::new();
-    };
+fn cargo_dependencies(text: &str) -> Option<Vec<(Registry, String)>> {
+    let table = toml::from_str::<toml::Table>(text).ok()?;
     let mut out = Vec::new();
 
     // Covers `[dependencies]`, `[target.*.dependencies]`, and `[workspace.dependencies]`
     collect_cargo(&toml::Value::Table(table), &mut out);
 
-    out
+    Some(out)
 }
 
 fn requirement_name(line: &str) -> Option<String> {
@@ -258,10 +460,8 @@ fn requirement_name(line: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-fn pyproject_dependencies(text: &str) -> Vec<(Registry, String)> {
-    let Ok(table) = toml::from_str::<toml::Table>(text) else {
-        return Vec::new();
-    };
+fn pyproject_dependencies(text: &str) -> Option<Vec<(Registry, String)>> {
+    let table = toml::from_str::<toml::Table>(text).ok()?;
     let mut out = Vec::new();
     let mut lists: Vec<&toml::Value> = Vec::new();
 
@@ -309,7 +509,7 @@ fn pyproject_dependencies(text: &str) -> Vec<(Registry, String)> {
         }
     }
 
-    out
+    Some(out)
 }
 
 fn go_dependencies(text: &str) -> Vec<(Registry, String)> {
@@ -355,9 +555,9 @@ fn is_package(registry: Registry, dependency: &str, package: &str) -> bool {
 /// `manifests` are `(path, text)` pairs of every file in the build folder (non-manifests are
 /// ignored)
 #[must_use]
-pub fn check(
+pub fn check<P: AsRef<str>, T: AsRef<str>>(
     packages: &BTreeSet<(Registry, String)>,
-    manifests: &[(String, String)],
+    manifests: &[(P, T)],
 ) -> DependencyReport {
     let mut report = DependencyReport {
         original_is_package: !packages.is_empty(),
@@ -366,15 +566,22 @@ pub fn check(
     };
 
     for (path, text) in manifests {
+        let (path, text): (&str, &str) = (path.as_ref(), text.as_ref());
         let file = path.rsplit('/').next().unwrap_or(path);
 
         if !MANIFESTS.contains(&file) && !is_requirements(file) {
             continue;
         }
 
-        report.manifests.push(path.clone());
+        report.manifests.push(path.to_owned());
 
-        for (registry, name) in declared(path, text) {
+        let Some(found) = declared(path, text) else {
+            report.unreadable.push(path.to_owned());
+
+            continue;
+        };
+
+        for (registry, name) in found {
             report.dependencies_checked += 1;
 
             if packages
@@ -382,7 +589,7 @@ pub fn check(
                 .any(|(kind, package)| *kind == registry && is_package(registry, &name, package))
             {
                 report.hits.push(DependencyHit {
-                    manifest: path.clone(),
+                    manifest: path.to_owned(),
                     dependency: name,
                 });
             }
@@ -390,6 +597,7 @@ pub fn check(
     }
 
     report.manifests.sort();
+    report.unreadable.sort();
     report.hits.sort_by(|a, b| {
         a.manifest
             .cmp(&b.manifest)
@@ -554,5 +762,66 @@ mod tests {
         assert!(report.passed());
         assert!(!report.original_is_package);
         assert_eq!(report.manifests, ["package.json"]);
+    }
+
+    #[test]
+    fn workspace_members_are_packages_of_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+
+        put(
+            "package.json",
+            r#"{"name": "root-app", "workspaces": {"packages": ["packages/*", "apps/web"]}}"#,
+        );
+        put("packages/a/package.json", r#"{"name": "@o/a"}"#);
+        put("packages/b/package.json", r#"{"name": "@o/b"}"#);
+        put("apps/web/package.json", r#"{"name": "@o/web"}"#);
+        put("elsewhere/package.json", r#"{"name": "@o/not-listed"}"#);
+        put("pnpm-workspace.yaml", "packages:\n  - 'tools/**'\n");
+        put("tools/x/y/package.json", r#"{"name": "@o/deep"}"#);
+        put("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        put("crates/one/Cargo.toml", "[package]\nname = \"one_crate\"\n");
+        put(
+            "go.work",
+            "go 1.22\nuse (\n\t./svc/api\n\t./svc/web\n)\nuse ./lib\n",
+        );
+        put("svc/api/go.mod", "module example.com/o/api\n");
+        put("lib/go.mod", "module example.com/o/lib\n");
+
+        let found: Vec<String> = original_packages(dir.path())
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+
+        for name in [
+            "root-app",
+            "@o/a",
+            "@o/b",
+            "@o/web",
+            "@o/deep",
+            "one-crate",
+            "example.com/o/api",
+            "example.com/o/lib",
+        ] {
+            assert!(found.iter().any(|f| f == name), "{name} in {found:?}");
+        }
+
+        assert!(!found.iter().any(|f| f == "@o/not-listed"));
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_parse_is_reported() {
+        let report = check(
+            &source_with(&[("package.json", r#"{"name": "widget"}"#)]),
+            &manifests(&[("package.json", "{ nope"), ("Cargo.toml", "[package")]),
+        );
+
+        assert_eq!(report.unreadable, ["Cargo.toml", "package.json"]);
+        assert!(!report.passed());
     }
 }

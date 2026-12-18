@@ -26,6 +26,42 @@ const OWNED: [&str; 6] = [
     "SECURITY.md",
 ];
 
+/// What the post-step writes, for the audit to tell canonical files from edited ones
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    /// The license text
+    pub license: String,
+    /// `NOTICE`
+    pub notice: String,
+    /// The community files, `(file name, content)`
+    pub community: Vec<(&'static str, String)>,
+    /// The body of the README's Disclaimer section
+    pub readme_disclaimer: String,
+    /// The body of the README's License section
+    pub readme_license: String,
+}
+
+/// The canonical files for this run, or `None` when its license is not supported
+#[must_use]
+pub fn expected(run: &Run) -> Option<Expected> {
+    let options = &run.state.options;
+    let name = options.new_name.trim();
+    let license = crate::license::normalize(&options.license)?;
+    let holder = format!("The {name} contributors");
+
+    Some(Expected {
+        license: crate::license::text(license, &holder, &year(&run.state.created_at)),
+        notice: notice(name, license),
+        community: vec![
+            ("CONTRIBUTING.md", contributing(name)),
+            ("CODE_OF_CONDUCT.md", CODE_OF_CONDUCT.to_owned()),
+            ("SECURITY.md", security(name)),
+        ],
+        readme_disclaimer: README_DISCLAIMER.to_owned(),
+        readme_license: format!("Licensed under {license}. See [LICENSE](LICENSE)."),
+    })
+}
+
 /// What the post-step did
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PostReport {
@@ -96,6 +132,53 @@ pub fn write_post_files(run: &Run) -> Result<PostReport> {
     }
 
     Ok(report)
+}
+
+/// Delete installed dependencies and caches from the build folder: `node_modules`, `.venv`,
+/// `__pycache__`, and `target` beside a `Cargo.toml`, at any depth
+///
+/// The audit refuses a rebuild that holds them (it reads every file of the rebuild, and they are
+/// large and not part of it). Nothing is followed: a link with one of these names is removed as
+/// a link, and removal works only inside `build`. Returns the paths removed, relative to `build`
+///
+/// # Errors
+///
+/// Returns an I/O error when a folder cannot be read or removed
+pub fn remove_installed_dependencies(build: &Path) -> Result<Vec<String>> {
+    let mut removed = Vec::new();
+    let mut pending = vec![build.to_path_buf()];
+
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let installed = matches!(name.as_str(), "node_modules" | ".venv" | "__pycache__")
+                || (name == "target" && dir.join("Cargo.toml").is_file());
+
+            if installed {
+                if kind.is_dir() {
+                    std::fs::remove_dir_all(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+
+                removed.push(
+                    path.strip_prefix(build)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            } else if kind.is_dir() && name != ".git" {
+                pending.push(path);
+            }
+        }
+    }
+
+    removed.sort();
+
+    Ok(removed)
 }
 
 fn refuse_symlinks(build: &Path) -> Result<()> {

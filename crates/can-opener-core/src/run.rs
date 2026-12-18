@@ -394,10 +394,14 @@ impl Run {
         saved
     }
 
-    /// Whether every stage is done and a person signed off the audit report
+    /// Whether every stage is done, a person signed off the audit report, and nothing the
+    /// report covers has changed since: the report, its artifacts, and the rebuild folder are
+    /// hashed again (see [`crate::audit::verify_signed`])
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.next_stage().is_none() && self.state.sign_off.is_some()
+        self.next_stage().is_none()
+            && self.state.sign_off.is_some()
+            && crate::audit::verify_signed(self).is_ok()
     }
 
     /// Folder for the resolved build stack (`resolved.json`), created on demand

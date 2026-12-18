@@ -8,11 +8,14 @@
 //! SVG is not rasterized (that needs a renderer, which is a large dependency for one check).
 //! Its path data is compared as text instead, and the report says so
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
 
-use super::leak::longest_common_run;
+use super::files::{Entry, MAX_IMAGE_BYTES, SideCoverage, read_bytes};
+use super::leak::shingles;
 
 /// Hamming distance at or below which two images are the same asset
 pub const MAX_DISTANCE: u32 = 6;
@@ -36,6 +39,12 @@ const MAX_SIDE: u32 = 16_384;
 /// Most memory the decoder may allocate
 const MAX_ALLOC: u64 = 512 * 1024 * 1024;
 
+/// Most image bytes read per side
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Longest time spent reading and hashing the images of one side
+const MAX_WALL: Duration = Duration::from_secs(120);
+
 /// Note added to every report that covers SVG files
 pub const SVG_NOTE: &str = "SVG files are compared as path data text, not rasterized";
 
@@ -55,31 +64,34 @@ fn extension(path: &str) -> Option<String> {
         .map(|(_, ext)| ext.to_ascii_lowercase())
 }
 
-/// The dHash of an encoded image, or `None` when it cannot be decoded, is too small, or is flat
+/// What hashing an image gave
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hashed {
+    /// The 64-bit difference hash
+    Hash(u64),
+    /// The bytes are not an image the decoder reads
+    Undecodable,
+    /// A side under 8 pixels, or a flat image with no shape to compare
+    SmallOrFlat,
+}
+
+/// The dHash of an encoded image, saying why when there is none
 #[must_use]
-pub fn dhash(bytes: &[u8]) -> Option<u64> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_ALLOC);
-    reader.limits(limits);
-
-    let decoded = reader.decode().ok()?;
+pub fn dhash_detail(bytes: &[u8]) -> Hashed {
+    let Some(decoded) = decode(bytes) else {
+        return Hashed::Undecodable;
+    };
 
     if decoded.width() < MIN_SIDE || decoded.height() < MIN_SIDE {
-        return None;
+        return Hashed::SmallOrFlat;
     }
 
     let small = image::imageops::resize(&decoded.to_luma8(), 9, 8, FilterType::Triangle);
-    let lowest = small.pixels().map(|pixel| pixel.0[0]).min()?;
-    let highest = small.pixels().map(|pixel| pixel.0[0]).max()?;
+    let lowest = small.pixels().map(|pixel| pixel.0[0]).min().unwrap_or(0);
+    let highest = small.pixels().map(|pixel| pixel.0[0]).max().unwrap_or(0);
 
     if highest - lowest < MIN_SPREAD {
-        return None;
+        return Hashed::SmallOrFlat;
     }
 
     let mut hash = 0_u64;
@@ -94,7 +106,30 @@ pub fn dhash(bytes: &[u8]) -> Option<u64> {
         }
     }
 
-    Some(hash)
+    Hashed::Hash(hash)
+}
+
+fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+
+    reader.decode().ok()
+}
+
+/// The dHash of an encoded image, or `None` when it cannot be decoded, is too small, or is flat
+#[must_use]
+pub fn dhash(bytes: &[u8]) -> Option<u64> {
+    match dhash_detail(bytes) {
+        Hashed::Hash(hash) => Some(hash),
+        _ => None,
+    }
 }
 
 /// Number of differing bits between two hashes
@@ -130,15 +165,173 @@ fn svg_paths(text: &str) -> String {
     out
 }
 
-/// Whether two SVG files draw the same thing, judged by their text
-fn svg_match(a: &str, b: &str) -> bool {
-    let (paths_a, paths_b) = (svg_paths(a), svg_paths(b));
+/// The shingle sets of one SVG file, kept in place of its text
+struct Svg {
+    path: String,
+    /// Windows of [`SVG_RUN`] tokens of path data (empty when the file has none)
+    paths: HashSet<u64>,
+    /// Windows of [`SVG_TEXT_RUN`] tokens of the whole file
+    text: HashSet<u64>,
+}
 
-    if paths_a.trim().is_empty() || paths_b.trim().is_empty() {
-        return longest_common_run(a, b) >= SVG_TEXT_RUN;
+impl Svg {
+    fn new(path: &str, bytes: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(bytes);
+        let data = svg_paths(&text);
+
+        Self {
+            path: path.to_owned(),
+            paths: if data.trim().is_empty() {
+                HashSet::new()
+            } else {
+                shingles(&data, SVG_RUN)
+            },
+            text: shingles(&text, SVG_TEXT_RUN),
+        }
     }
 
-    longest_common_run(&paths_a, &paths_b) >= SVG_RUN
+    /// Whether the two files draw the same thing: a shared run of path data, or for a file with
+    /// no path data a shared run of the markup
+    fn matches(&self, other: &Self) -> bool {
+        if self.paths.is_empty() || other.paths.is_empty() {
+            intersects(&self.text, &other.text)
+        } else {
+            intersects(&self.paths, &other.paths)
+        }
+    }
+}
+
+fn intersects(a: &HashSet<u64>, b: &HashSet<u64>) -> bool {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+
+    small.iter().any(|hash| large.contains(hash))
+}
+
+/// How much image data the check may read, in bytes and in time
+///
+/// Running out is a recorded skip on the original's side and a failure on the rebuild's
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    remaining: u64,
+    deadline: Instant,
+}
+
+impl Budget {
+    /// A budget of `bytes` and `wall` time from now
+    #[must_use]
+    pub fn new(bytes: u64, wall: Duration) -> Self {
+        Self {
+            remaining: bytes,
+            deadline: Instant::now() + wall,
+        }
+    }
+
+    /// The default budget: 512 MB and two minutes per side
+    #[must_use]
+    pub fn standard() -> Self {
+        Self::new(MAX_TOTAL_BYTES, MAX_WALL)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.remaining == 0 || Instant::now() >= self.deadline
+    }
+
+    const fn spend(&mut self, bytes: usize) {
+        self.remaining = self.remaining.saturating_sub(bytes as u64);
+    }
+}
+
+/// The images of one side, reduced to hashes: bytes are dropped as soon as they are hashed
+#[derive(Default)]
+pub struct Scan {
+    rasters: Vec<(String, u64)>,
+    svgs: Vec<Svg>,
+    skipped: usize,
+}
+
+/// What adding one image gave
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    /// Hashed
+    Taken,
+    /// Not decodable
+    Undecodable,
+    /// Too small or flat to hash
+    SmallOrFlat,
+}
+
+impl Scan {
+    /// Hash one image
+    pub fn add(&mut self, path: &str, bytes: &[u8]) -> Added {
+        if extension(path).is_some_and(|ext| ext == "svg") {
+            self.svgs.push(Svg::new(path, bytes));
+
+            return Added::Taken;
+        }
+
+        match dhash_detail(bytes) {
+            Hashed::Hash(hash) => {
+                self.rasters.push((path.to_owned(), hash));
+
+                Added::Taken
+            }
+            Hashed::Undecodable => {
+                self.skipped += 1;
+
+                Added::Undecodable
+            }
+            Hashed::SmallOrFlat => {
+                self.skipped += 1;
+
+                Added::SmallOrFlat
+            }
+        }
+    }
+
+    /// Images hashed
+    #[must_use]
+    pub const fn hashed(&self) -> usize {
+        self.rasters.len() + self.svgs.len()
+    }
+}
+
+/// Hash the images among `entries` one at a time, within `budget`
+///
+/// Each image is read, hashed, and dropped. What cannot be hashed is recorded in `coverage`:
+/// over the image size limit (`too_large`), unreadable, undecodable (`unreadable_image`), small
+/// or flat, and not reached because the budget ran out
+pub fn scan_entries(entries: &[Entry], budget: &mut Budget, coverage: &mut SideCoverage) -> Scan {
+    let mut scan = Scan::default();
+
+    for entry in entries.iter().filter(|entry| is_image(&entry.rel)) {
+        if budget.exhausted() {
+            coverage.image_budget_exhausted.add(&entry.rel);
+
+            continue;
+        }
+
+        if entry.size > MAX_IMAGE_BYTES {
+            coverage.too_large.add(&entry.rel);
+
+            continue;
+        }
+
+        let Some(bytes) = read_bytes(entry, MAX_IMAGE_BYTES) else {
+            coverage.unreadable.add(&entry.rel);
+
+            continue;
+        };
+
+        budget.spend(bytes.len());
+
+        match scan.add(&entry.rel, &bytes) {
+            Added::Taken => {}
+            Added::Undecodable => coverage.unreadable_image.add(&entry.rel),
+            Added::SmallOrFlat => coverage.small_or_flat_image.add(&entry.rel),
+        }
+    }
+
+    scan
 }
 
 /// One rebuild image that matches an original image
@@ -159,7 +352,7 @@ pub struct AssetReport {
     pub original_images: usize,
     /// Rebuild images hashed
     pub rebuild_images: usize,
-    /// Images skipped on either side: undecodable, too small, or flat
+    /// Images skipped on either side: undecodable, too small, or flat (see the coverage for the rebuild's)
     pub skipped: usize,
     /// Rebuild images that match an original
     pub matches: Vec<AssetMatch>,
@@ -181,67 +374,81 @@ impl AssetReport {
 /// files are compared as text
 #[must_use]
 pub fn compare(original: &[(String, Vec<u8>)], rebuild: &[(String, Vec<u8>)]) -> AssetReport {
-    let mut report = AssetReport::default();
-    let mut originals: Vec<(&str, u64)> = Vec::new();
-    let mut original_svgs: Vec<(&str, String)> = Vec::new();
+    let mut originals = Scan::default();
+    let mut rebuilds = Scan::default();
 
     for (path, bytes) in original {
-        if extension(path).is_some_and(|ext| ext == "svg") {
-            original_svgs.push((path, String::from_utf8_lossy(bytes).into_owned()));
-        } else if let Some(hash) = dhash(bytes) {
-            originals.push((path, hash));
-        } else {
-            report.skipped += 1;
+        originals.add(path, bytes);
+    }
+
+    for (path, bytes) in rebuild {
+        rebuilds.add(path, bytes);
+    }
+
+    compare_scans(&originals, &rebuilds)
+}
+
+/// Compare the hashed images of the two sides
+#[must_use]
+pub fn compare_scans(original: &Scan, rebuild: &Scan) -> AssetReport {
+    let mut report = AssetReport {
+        original_images: original.hashed(),
+        rebuild_images: rebuild.hashed(),
+        skipped: original.skipped + rebuild.skipped,
+        ..AssetReport::default()
+    };
+
+    // The original's SVG shingles, so a rebuild file looks up only the files it shares one with
+    let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
+
+    for (at, svg) in original.svgs.iter().enumerate() {
+        for hash in svg.paths.iter().chain(&svg.text) {
+            let slot = index.entry(*hash).or_default();
+
+            if slot.last() != Some(&at) {
+                slot.push(at);
+            }
         }
     }
 
-    report.original_images = originals.len() + original_svgs.len();
+    for svg in &rebuild.svgs {
+        let candidates: BTreeSet<usize> = svg
+            .paths
+            .iter()
+            .chain(&svg.text)
+            .filter_map(|hash| index.get(hash))
+            .flatten()
+            .copied()
+            .collect();
 
-    for (path, bytes) in rebuild {
-        if extension(path).is_some_and(|ext| ext == "svg") {
-            report.rebuild_images += 1;
+        for at in candidates {
+            let other = &original.svgs[at];
 
-            let text = String::from_utf8_lossy(bytes);
-
-            for (original_path, original_text) in &original_svgs {
-                if svg_match(&text, original_text) {
-                    report.matches.push(AssetMatch {
-                        rebuild_file: path.clone(),
-                        original_file: (*original_path).to_owned(),
-                        distance: None,
-                    });
-                }
+            if svg.matches(other) {
+                report.matches.push(AssetMatch {
+                    rebuild_file: svg.path.clone(),
+                    original_file: other.path.clone(),
+                    distance: None,
+                });
             }
-
-            continue;
         }
+    }
 
-        let Some(hash) = dhash(bytes) else {
-            report.skipped += 1;
-
-            continue;
-        };
-
-        report.rebuild_images += 1;
-
-        for (original_path, original_hash) in &originals {
-            let apart = distance(hash, *original_hash);
+    for (path, hash) in &rebuild.rasters {
+        for (original_path, original_hash) in &original.rasters {
+            let apart = distance(*hash, *original_hash);
 
             if apart <= MAX_DISTANCE {
                 report.matches.push(AssetMatch {
                     rebuild_file: path.clone(),
-                    original_file: (*original_path).to_owned(),
+                    original_file: original_path.clone(),
                     distance: Some(apart),
                 });
             }
         }
     }
 
-    if !original_svgs.is_empty()
-        || rebuild
-            .iter()
-            .any(|(path, _)| extension(path).is_some_and(|ext| ext == "svg"))
-    {
+    if !original.svgs.is_empty() || !rebuild.svgs.is_empty() {
         report.notes.push(SVG_NOTE.to_owned());
     }
 
@@ -404,5 +611,85 @@ mod tests {
         assert_eq!(hit.matches[0].distance, None);
         assert!(hit.notes.iter().any(|note| note.contains("not rasterized")));
         assert!(compare(&original, &other).passed());
+    }
+
+    #[test]
+    fn the_image_budget_ends_the_scan_and_lists_what_was_not_read() {
+        use super::{Budget, scan_entries};
+        use crate::audit::files::{Entry, SideCoverage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+
+        for name in ["a.png", "b.png", "c.png"] {
+            let path = dir.path().join(name);
+
+            std::fs::write(&path, encode(64, 64, first, ImageFormat::Png)).unwrap();
+            entries.push(Entry {
+                rel: name.to_owned(),
+                size: std::fs::metadata(&path).unwrap().len(),
+                path,
+            });
+        }
+
+        let mut coverage = SideCoverage::default();
+        let mut budget = Budget::new(1, std::time::Duration::from_secs(60));
+        let scan = scan_entries(&entries, &mut budget, &mut coverage);
+
+        assert_eq!(scan.hashed(), 1);
+        assert_eq!(coverage.image_budget_exhausted.count, 2);
+        assert!(
+            coverage
+                .rebuild_failures()
+                .iter()
+                .any(|line| line.contains("image budget"))
+        );
+
+        let mut coverage = SideCoverage::default();
+        let mut expired = Budget::new(u64::MAX, std::time::Duration::ZERO);
+
+        assert_eq!(
+            scan_entries(&entries, &mut expired, &mut coverage).hashed(),
+            0
+        );
+        assert_eq!(coverage.image_budget_exhausted.count, 3);
+    }
+
+    #[test]
+    fn undecodable_and_flat_images_are_told_apart() {
+        use super::{Hashed, dhash_detail};
+
+        assert_eq!(dhash_detail(b"nope"), Hashed::Undecodable);
+        assert_eq!(
+            dhash_detail(&encode(64, 64, |_, _| 90, ImageFormat::Png)),
+            Hashed::SmallOrFlat
+        );
+    }
+
+    #[test]
+    fn many_svgs_are_matched_through_the_index() {
+        let path = "M10 10 L20 30 C 40 50 60 70 80 90 L100 110 L120 130 L140 150 L160 170 L180 190 L200 210 Z M5 5 L6 7";
+        let mut original: Vec<(String, Vec<u8>)> = (0..50)
+            .map(|n| {
+                (
+                    format!("o{n}.svg"),
+                    format!("<svg><path d=\"M{n} 1 L{n} 2 L{n} 3\"/></svg>").into_bytes(),
+                )
+            })
+            .collect();
+
+        original.push((
+            "twin.svg".to_owned(),
+            format!("<svg><path d=\"{path}\"/></svg>").into_bytes(),
+        ));
+
+        let rebuild = vec![(
+            "n.svg".to_owned(),
+            format!("<svg viewBox=\"0 0 1 1\"><path d=\"{path}\"/></svg>").into_bytes(),
+        )];
+        let report = compare(&original, &rebuild);
+
+        assert_eq!(report.matches.len(), 1, "{report:?}");
+        assert_eq!(report.matches[0].original_file, "twin.svg");
     }
 }

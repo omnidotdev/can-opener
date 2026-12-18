@@ -298,3 +298,44 @@ fn a_link_swapped_in_after_the_check_is_replaced_not_followed() {
         "new"
     );
 }
+
+#[test]
+fn installed_dependencies_are_removed_without_following_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let build = dir.path();
+
+    std::fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+    std::fs::create_dir_all(build.join("node_modules/dep")).unwrap();
+    std::fs::create_dir_all(build.join("app/__pycache__")).unwrap();
+    std::fs::create_dir_all(build.join("src")).unwrap();
+    std::fs::create_dir_all(build.join("rust/target/debug")).unwrap();
+    std::fs::create_dir_all(build.join("plain/target")).unwrap();
+    std::fs::write(build.join("node_modules/dep/i.js"), "a").unwrap();
+    std::fs::write(build.join("src/main.js"), "b").unwrap();
+    std::fs::write(build.join("rust/Cargo.toml"), "[package]").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), build.join("node_modules/dep/out")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), build.join(".venv")).unwrap();
+    }
+
+    let removed = super::remove_installed_dependencies(build).unwrap();
+
+    assert!(removed.contains(&"node_modules".to_owned()), "{removed:?}");
+    assert!(removed.contains(&"app/__pycache__".to_owned()));
+    assert!(removed.contains(&"rust/target".to_owned()));
+    assert!(!build.join("node_modules").exists());
+    assert!(!build.join("rust/target").exists());
+    // `target` without a manifest beside it is a source folder
+    assert!(build.join("plain/target").is_dir());
+    assert!(build.join("src/main.js").is_file());
+    assert!(build.join("rust/Cargo.toml").is_file());
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+        "keep"
+    );
+    #[cfg(unix)]
+    assert!(std::fs::symlink_metadata(build.join(".venv")).is_err());
+}

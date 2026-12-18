@@ -7,29 +7,25 @@
 //! listed, for the user. A passing report goes into the rebuild as `PROVENANCE.md`; the run is
 //! complete once a person signs it off (see [`crate::audit::sign_off`])
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-use regex::Regex;
-
-use crate::audit::assets::{self, AssetReport};
+use crate::audit::assets::{self, AssetReport, Budget};
 use crate::audit::deps;
-use crate::audit::files::{
-    self, Entry, MAX_IMAGE_BYTES, PROVENANCE_FILE, machine_written, read_bytes, read_tree,
-};
+use crate::audit::files::{self, Coverage, Entry, PROVENANCE_FILE, Side, read_bytes, read_tree};
 use crate::audit::leak::{self, ForbiddenNames, redact_names};
-use crate::audit::lex::{family_of, string_literals};
 use crate::audit::report::{
     AlternativeInfo, AttestationInfo, BuildSummary, Checks, FileHash, FilterSummary, NamesReport,
     ParitySummary, REPORT_JSON, REPORT_MD, REPORT_VERSION, Report, StageModels, Status, TargetInfo,
     TextReport, TurnHash, render, tree_sha256,
 };
+use crate::audit::text::{Exempt, rebuild_exemption, text_of};
 use crate::audit::winnow;
 use crate::model::Usage;
 use crate::run::{Run, Stage};
 use crate::sandbox::Sandbox;
 use crate::stages::build::BuildReport;
+use crate::stages::build::post;
 use crate::stages::filter::LeakCheckReport;
 use crate::stages::scout::ScoutReport;
 use crate::stages::spec::SECTIONS;
@@ -48,32 +44,8 @@ pub struct AuditOutcome {
     pub report_path: PathBuf,
 }
 
-/// Root-level files of the rebuild written from canonical text: license and community files
-const BOILERPLATE: [&str; 6] = [
-    "notice",
-    "code_of_conduct",
-    "contributing",
-    "security",
-    "changelog",
-    "license",
-];
-
-/// Extensions of code files with markup in them, whose visible text is compared as well
-const TEMPLATES: [&str; 5] = ["jsx", "tsx", "vue", "svelte", "astro"];
-
-/// Extensions of documents compared as a whole
-const DOCUMENTS: [&str; 6] = ["md", "mdx", "txt", "rst", "adoc", "markdown"];
-
 /// Largest transcript read, in bytes
 const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
-
-static TEXT_NODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r">([^<>{}]{3,})<").expect("static pattern"));
-
-static ATTRIBUTE_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:alt|title|placeholder|aria-label)\s*=\s*"([^"]{3,})""#)
-        .expect("static pattern")
-});
 
 fn stage_error(reason: impl Into<String>) -> Error {
     Error::Stage {
@@ -109,8 +81,8 @@ pub fn run(run: &mut Run) -> Result<AuditOutcome> {
 
     let names = leak::forbidden_names(run)?;
     let canaries = run.state.options.canaries.clone();
-    let checks = run_checks(run, &build, &names, &canaries)?;
-    let mut report = gather(run, &build, checks)?;
+    let (checks, coverage) = run_checks(run, &build, &names, &canaries)?;
+    let mut report = gather(run, &build, checks, coverage)?;
 
     report.report_sha256 = report.compute_sha256();
 
@@ -130,6 +102,24 @@ pub fn run(run: &mut Run) -> Result<AuditOutcome> {
         report,
         report_path: path,
     })
+}
+
+/// [`run`] on a blocking thread, for callers in async code
+///
+/// Takes the run and hands it back with the outcome, since the work needs it for as long as it
+/// takes. The outer error is a failure to join the thread (a panic in the audit)
+///
+/// # Errors
+///
+/// Returns [`Error::Stage`] when the audit thread panicked or was cancelled
+pub async fn run_blocking(mut run_state: Run) -> Result<(Run, Result<AuditOutcome>)> {
+    tokio::task::spawn_blocking(move || {
+        let outcome = run(&mut run_state);
+
+        (run_state, outcome)
+    })
+    .await
+    .map_err(|err| stage_error(format!("the audit did not finish: {err}")))
 }
 
 /// Write `report.json` and `REPORT.md` into `<run>/audit/`, and on a pass `build/PROVENANCE.md`
@@ -162,59 +152,67 @@ fn copy_provenance(build: &Path, markdown: &Path) -> Result<()> {
 }
 
 /// Run every check over the rebuild and the original's material
+///
+/// The rebuild is read whole: nothing is left out of it but `.git`, and a file that cannot be
+/// read is recorded in the coverage, which fails the audit. The original's side may skip files
+/// (recorded)
 fn run_checks(
     run: &Run,
     build: &Path,
     names: &ForbiddenNames,
     canaries: &[String],
-) -> Result<Checks> {
+) -> Result<(Checks, Coverage)> {
     let study = run.dir(Stage::Study)?;
     let repo = matches!(run.state.target, Target::Repo { .. });
     let source = study.join("source");
     let pages = study.join("pages");
-    let rebuild = read_tree(build, false)?;
-    let rebuild_source: Vec<(String, String)> = rebuild
-        .iter()
-        .filter(|(path, text)| !machine_written(path, text))
-        .cloned()
-        .collect();
-    let original_source = if repo {
-        read_tree(&source, true)?
-    } else {
-        Vec::new()
-    };
-
-    let clones = winnow::detect(&original_source, &rebuild_source);
+    let rebuild = read_tree(build, Side::Rebuild)?;
+    let mut original = read_tree(if repo { &source } else { &pages }, Side::Original)?;
 
     let original_texts: Vec<String> = if repo {
-        original_source
+        original
+            .files
             .iter()
-            .filter_map(|(path, text)| text_of(path, text))
+            .filter_map(|(path, text)| text_of(path, text).map(std::borrow::Cow::into_owned))
             .collect()
     } else {
-        read_tree(&pages, true)?
-            .into_iter()
-            .map(|(_, text)| text)
+        original
+            .files
+            .iter()
+            .map(|(_, text)| text.clone())
             .collect()
     };
-    let rebuild_texts: Vec<(String, String)> = rebuild_source
-        .iter()
-        .filter(|(path, _)| !boilerplate(path))
-        .filter_map(|(path, text)| {
-            let text = if is_readme(path) {
-                strip_legal_sections(text)
-            } else {
-                text.clone()
-            };
 
-            text_of(path, &text).map(|text| (path.clone(), text))
-        })
-        .collect();
+    // The canonical files the post-step writes are not compared while they are unchanged
+    let expected = post::expected(run);
+    let mut rebuild_texts: Vec<(String, std::borrow::Cow<'_, str>)> = Vec::new();
+
+    for (path, text) in &rebuild.files {
+        let (checked, stripped);
+
+        match rebuild_exemption(path, text, expected.as_ref()) {
+            Exempt::Whole => continue,
+            Exempt::Stripped(readme) => {
+                stripped = readme;
+                checked = stripped.as_str();
+            }
+            Exempt::No => checked = text.as_str(),
+        }
+
+        if let Some(found) = text_of(path, checked) {
+            rebuild_texts.push((path.clone(), std::borrow::Cow::Owned(found.into_owned())));
+        }
+    }
+
     let mut shared = leak::shared_text(&rebuild_texts, &original_texts);
 
     for finding in &mut shared {
         finding.excerpt = redact_names(&finding.excerpt, names, canaries);
     }
+
+    // A scaffold file that fails the text check is compared for clones as well
+    let text_failed: HashSet<String> = shared.iter().map(|found| found.file.clone()).collect();
+    let clones = winnow::detect_with(&original.files, &rebuild.files, &text_failed);
 
     let text = TextReport {
         rebuild_texts: rebuild_texts.len(),
@@ -222,20 +220,33 @@ fn run_checks(
         findings: shared,
     };
 
-    let original_images = if repo {
-        images(&source)?
+    // Images are hashed one at a time and dropped, so memory does not grow with the trees
+    let image_root = if repo {
+        source.clone()
     } else {
-        images(&study.join("assets"))?
+        study.join("assets")
     };
-    let rebuild_images = images(build)?;
-    let assets: AssetReport = assets::compare(&original_images, &rebuild_images);
+    let original_images = files::walk(&image_root, Side::Original)?;
+    let rebuild_images = files::walk(build, Side::Rebuild)?;
+    let original_scan = assets::scan_entries(
+        &original_images.files,
+        &mut Budget::standard(),
+        &mut original.coverage,
+    );
+    let mut rebuild_coverage = rebuild.coverage;
+    let rebuild_scan = assets::scan_entries(
+        &rebuild_images.files,
+        &mut Budget::standard(),
+        &mut rebuild_coverage,
+    );
+    let assets: AssetReport = assets::compare_scans(&original_scan, &rebuild_scan);
 
-    let mut found = leak::check_texts(&rebuild, names, canaries);
+    let mut found = leak::check_texts(&rebuild.files, names, canaries);
 
     found.sort_by(|a, b| a.file.cmp(&b.file));
 
     let names_report = NamesReport {
-        files_checked: rebuild.len(),
+        files_checked: rebuild.files.len(),
         findings: found,
     };
 
@@ -244,118 +255,21 @@ fn run_checks(
     } else {
         BTreeSet::new()
     };
-    let dependencies = deps::check(&packages, &rebuild);
+    let dependencies = deps::check(&packages, &rebuild.files);
 
-    Ok(Checks {
-        clones,
-        text,
-        assets,
-        names: names_report,
-        dependencies,
-    })
-}
-
-/// The images under `root`, `(relative path, bytes)`
-fn images(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    let walked = files::walk(root)?;
-
-    Ok(walked
-        .files
-        .iter()
-        .filter(|entry| assets::is_image(&entry.rel))
-        .filter_map(|entry| {
-            read_bytes(entry, MAX_IMAGE_BYTES).map(|bytes| (entry.rel.clone(), bytes))
-        })
-        .collect())
-}
-
-fn extension(path: &str) -> String {
-    path.rsplit('/')
-        .next()
-        .and_then(|name| name.rsplit_once('.'))
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default()
-}
-
-/// The user-facing text of a file: documents whole, markup as visible text and attributes, other
-/// code as its string literals; `None` for everything else
-fn text_of(path: &str, text: &str) -> Option<String> {
-    let ext = extension(path);
-
-    if DOCUMENTS.contains(&ext.as_str()) {
-        return Some(text.to_owned());
-    }
-
-    let mut parts: Vec<String> = Vec::new();
-
-    if ext == "html" || ext == "htm" {
-        parts.extend(markup_text(text));
-    } else {
-        let family = family_of(path)?;
-
-        parts.extend(string_literals(text, family, ext == "rs"));
-
-        if TEMPLATES.contains(&ext.as_str()) {
-            parts.extend(markup_text(text));
-        }
-    }
-
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-/// Visible text nodes and descriptive attributes of markup
-fn markup_text(text: &str) -> Vec<String> {
-    TEXT_NODE
-        .captures_iter(text)
-        .chain(ATTRIBUTE_TEXT.captures_iter(text))
-        .filter_map(|caps| caps.get(1))
-        .map(|found| found.as_str().trim().to_owned())
-        .filter(|text| text.split_whitespace().count() >= 2)
-        .collect()
-}
-
-/// Whether a rebuild file is canonical boilerplate: a root-level license or community file, or
-/// the report itself
-fn boilerplate(path: &str) -> bool {
-    if path.contains('/') {
-        return false;
-    }
-
-    let lower = path.to_ascii_lowercase();
-    let stem = lower.split('.').next().unwrap_or(&lower);
-
-    path == PROVENANCE_FILE || BOILERPLATE.contains(&stem)
-}
-
-fn is_readme(path: &str) -> bool {
-    path.eq_ignore_ascii_case("README.md")
-}
-
-/// `text` without the `## Disclaimer` and `## License` sections, which the post-step writes
-fn strip_legal_sections(text: &str) -> String {
-    let mut out = String::new();
-    // Level of the heading that started the skipped section
-    let mut skipping: Option<usize> = None;
-
-    for line in text.lines() {
-        if line.starts_with('#') {
-            let level = line.chars().take_while(|c| *c == '#').count();
-            let title = line.trim_start_matches('#').trim().to_ascii_lowercase();
-
-            // A deeper heading stays inside the skipped section
-            if skipping.is_none_or(|from| level <= from) {
-                skipping =
-                    (level >= 2 && (title == "disclaimer" || title == "license")).then_some(level);
-            }
-        }
-
-        if skipping.is_none() {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-
-    out
+    Ok((
+        Checks {
+            clones,
+            text,
+            assets,
+            names: names_report,
+            dependencies,
+        },
+        Coverage {
+            original: original.coverage,
+            rebuild: rebuild_coverage,
+        },
+    ))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T> {
@@ -365,7 +279,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<
     serde_json::from_slice(&bytes).map_err(|err| stage_error(format!("cannot parse {what}: {err}")))
 }
 
-fn hash_file(run: &Run, relative: &str) -> Result<Option<FileHash>> {
+pub(crate) fn hash_file(run: &Run, relative: &str) -> Result<Option<FileHash>> {
     let path = run.root.join(relative);
 
     match std::fs::read(&path) {
@@ -380,7 +294,7 @@ fn hash_file(run: &Run, relative: &str) -> Result<Option<FileHash>> {
 
 /// Everything the report records besides the checks
 #[allow(clippy::too_many_lines)]
-fn gather(run: &Run, build: &Path, checks: Checks) -> Result<Report> {
+fn gather(run: &Run, build: &Path, checks: Checks, coverage: Coverage) -> Result<Report> {
     let state = &run.state;
     let scout: ScoutReport = read_json(&run.root.join("scout/report.json"), "the Scout report")?;
     let leak_check: LeakCheckReport = read_json(
@@ -433,7 +347,9 @@ fn gather(run: &Run, build: &Path, checks: Checks) -> Result<Report> {
     artifacts.extend(transcripts);
     artifacts.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let failures = checks.failures();
+    let mut failures = checks.failures();
+
+    failures.extend(coverage.rebuild.rebuild_failures());
     let (kind, location) = match &state.target {
         Target::Repo { location } => ("repository", location.clone()),
         Target::Web { url } => ("web app", url.clone()),
@@ -497,6 +413,7 @@ fn gather(run: &Run, build: &Path, checks: Checks) -> Result<Report> {
         importer,
         toggles: state.options.toggles.clone(),
         checks,
+        coverage,
         artifacts,
         build_tree_sha256: build_tree(build)?,
         report_sha256: String::new(),
@@ -504,28 +421,33 @@ fn gather(run: &Run, build: &Path, checks: Checks) -> Result<Report> {
     })
 }
 
-/// SHA-256 over the rebuild's files (the provenance file and skipped folders left out)
-fn build_tree(build: &Path) -> Result<String> {
-    let walked = files::walk(build)?;
+/// SHA-256 over the rebuild's files (the provenance file and `.git` left out)
+///
+/// Every file the walk lists is hashed, streamed from disk without following links. A file that
+/// cannot be read hashes as unreadable, which no later read reproduces by accident
+pub(crate) fn build_tree(build: &Path) -> Result<String> {
+    let walked = files::walk(build, Side::Rebuild)?;
     let mut hashes = Vec::new();
 
     for entry in &walked.files {
         hashes.push(FileHash {
             path: entry.rel.clone(),
-            sha256: file_sha256(entry),
+            sha256: files::hash_entry(entry),
+        });
+    }
+
+    // Installed dependency folders are not walked, but a rebuild that holds one is not signable;
+    // their names still go into the hash
+    for dir in &walked.skipped_dirs {
+        hashes.push(FileHash {
+            path: format!("{dir}/"),
+            sha256: "installed-dependencies".to_owned(),
         });
     }
 
     hashes.sort_by(|a, b| a.path.cmp(&b.path));
 
     Ok(tree_sha256(&hashes))
-}
-
-fn file_sha256(entry: &Entry) -> String {
-    read_bytes(entry, 256 * 1024 * 1024).map_or_else(
-        || format!("unreadable-{}", entry.size),
-        |bytes| sha256_hex(&bytes),
-    )
 }
 
 /// The model turns recorded in `<run>/transcripts/*.jsonl` (the `.full.jsonl` files hold the

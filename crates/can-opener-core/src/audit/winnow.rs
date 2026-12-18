@@ -9,9 +9,14 @@
 //! A shared fingerprint only counts once the tokens behind it are compared one by one, so a
 //! hash collision can neither raise a score nor fake a run
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
-use super::lex::{Family, family_of, lex, normal};
+use regex::Regex;
+
+use super::files::SkipClass;
+use super::lex::{Family, Kind, family_of, lex, normal};
 
 /// Tokens per hashed window
 pub const K: usize = 15;
@@ -35,6 +40,18 @@ pub const MIN_RATIO_TOKENS: usize = 50;
 /// A run needs at least this many different tokens to count: a stretch of closing braces or
 /// repeated import lines is shared by every project
 const MIN_DISTINCT: usize = 6;
+
+/// The same, for a run that is mostly punctuation and import words: a config object shared by
+/// every project on a stack
+const MIN_DISTINCT_WEAK: usize = 12;
+
+/// Share of punctuation and import tokens above which a run needs [`MIN_DISTINCT_WEAK`]
+const WEAK_SHARE: f64 = 0.8;
+
+/// Words that make a token part of an import declaration
+const IMPORT_WORDS: [&str; 8] = [
+    "import", "from", "export", "require", "use", "package", "module", "include",
+];
 
 /// Most places kept per fingerprint, so a repetitive original cannot make a lookup quadratic
 const MAX_POSITIONS: usize = 32;
@@ -81,6 +98,14 @@ pub struct CloneReport {
     pub max_run: usize,
     /// Pairs that fail the audit
     pub failing: usize,
+    /// Fingerprint positions dropped because a fingerprint was already at its position limit
+    /// (a repetitive original; the comparison saw fewer places for it)
+    #[serde(default)]
+    pub position_cap_hits: usize,
+    /// Rebuild files left out of the comparison as stack scaffolding (tool config files and
+    /// re-export shims) that passed the text check
+    #[serde(default)]
+    pub scaffold_exempt: SkipClass,
 }
 
 impl CloneReport {
@@ -177,15 +202,234 @@ fn hash_window(tokens: &[u32]) -> u64 {
     hash ^ (hash >> 29)
 }
 
-fn normalize(path: &str, text: &str, interner: &mut Interner) -> Option<Vec<u32>> {
+/// Tools whose configuration files are scaffolding
+const CONFIGS: [&str; 13] = [
+    "vite", "next", "nuxt", "svelte", "astro", "tailwind", "postcss", "eslint", "prettier", "jest",
+    "vitest", "babel", "webpack",
+];
+
+fn has_extension(name: &str, ext: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|found| found.eq_ignore_ascii_case(ext))
+}
+
+/// Whether a path names stack scaffolding: tool configuration that every project on a stack
+/// writes alike
+#[must_use]
+pub fn is_scaffold_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+
+    CONFIGS.iter().any(|tool| {
+        name.strip_prefix(tool)
+            .is_some_and(|rest| rest.starts_with(".config.") || rest.starts_with("rc"))
+            || name
+                .strip_prefix(&format!(".{tool}"))
+                .is_some_and(|rest| rest.starts_with("rc"))
+    }) || name.starts_with("rollup.config.")
+        || name.starts_with("vitest.workspace.")
+        || (name.starts_with("tsconfig") && has_extension(&name, "json"))
+        || name == "jsconfig.json"
+        || name == "build.rs"
+        || name.starts_with("dockerfile")
+        || (name.starts_with("docker-compose")
+            && (has_extension(&name, "yml") || has_extension(&name, "yaml")))
+        || name == ".env.example"
+        || name == "setup.cfg"
+}
+
+/// Whether a file is a re-export shim: `index.*` of fewer than 20 lines
+fn is_shim(path: &str, text: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+
+    name.starts_with("index.") && text.lines().count() < 20
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn weak_share(weak: &[bool]) -> f64 {
+    weak.iter().filter(|flag| **flag).count() as f64 / weak.len().max(1) as f64
+}
+
+fn is_weak(kind: Kind, text: &str) -> bool {
+    kind == Kind::Punct
+        || (kind == Kind::Keyword
+            && IMPORT_WORDS
+                .iter()
+                .any(|word| text.eq_ignore_ascii_case(word)))
+}
+
+/// The tokens of a file and which of them are weak, imports left out
+fn normalize(path: &str, text: &str, interner: &mut Interner) -> Option<(Vec<u32>, Vec<bool>)> {
     let family = family_of(path)?;
     let rust = path.to_ascii_lowercase().ends_with(".rs");
-    let tokens = lex(text, family, rust && family == Family::CLike)
+    let text = strip_declarations(text, family);
+    let lexemes = lex(&text, family, rust && family == Family::CLike);
+    let tokens = lexemes
         .iter()
         .map(|lexeme| interner.id(&normal(lexeme)))
         .collect();
+    let weak = lexemes
+        .iter()
+        .map(|lexeme| is_weak(lexeme.kind, lexeme.text))
+        .collect();
 
-    Some(tokens)
+    Some((tokens, weak))
+}
+
+/// A multi-line declaration: how it starts, what its lines look like, and how it ends
+struct Block {
+    start: Regex,
+    inner: Regex,
+    end: Regex,
+}
+
+/// Declarations that fit on one line, and multi-line ones, for one family
+struct Declarations {
+    single: Vec<Regex>,
+    blocks: Vec<Block>,
+}
+
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("static pattern")
+}
+
+static C_LIKE_DECLARATIONS: LazyLock<Declarations> = LazyLock::new(|| Declarations {
+    single: vec![
+        re(
+            r#"^\s*import\s+(?:type\s+)?(?:[\w$*\s,{}]+\s+from\s+)?['"][^'"]+['"]\s*(?:(?:assert|with)\s*\{[^}]*\}\s*)?;?\s*$"#,
+        ),
+        re(
+            r#"^\s*export\s+(?:type\s+)?(?:\*(?:\s+as\s+[\w$]+)?|\{[\w$\s,]*\})\s+from\s+['"][^'"]+['"]\s*;?\s*$"#,
+        ),
+        re(
+            r#"^\s*(?:const|let|var)\s+[\w$\s,{}:]+=\s*require\(\s*['"][^'"]+['"]\s*\)(?:\.[\w$]+)?\s*;?\s*$"#,
+        ),
+        re(r"^\s*(?:pub(?:\([\w\s:]+\))?\s+)?use\s+[\w:{}\s,*]+;\s*$"),
+        re(r"^\s*(?:pub\s+)?mod\s+\w+\s*;\s*$"),
+        re(r"^\s*extern\s+crate\s+\w+(?:\s+as\s+\w+)?\s*;\s*$"),
+        re(r"^\s*package\s+[\w.]+\s*;?\s*$"),
+        re(r#"^\s*import\s+(?:\w+\s+|\.\s+|_\s+)?"[^"]+"\s*$"#),
+        re(r"^\s*(?:import|using|use)\s+(?:static\s+)?[\w.:\\*]+(?:\s+as\s+\w+)?\s*;?\s*$"),
+        re(r#"^\s*#\s*include\s*[<"][^>"]+[>"]\s*$"#),
+        re(r"^\s*#\s*pragma\s+once\s*$"),
+    ],
+    blocks: vec![
+        Block {
+            start: re(r"^\s*(?:import|export)\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{[\w$\s,:]*$"),
+            inner: re(r"^\s*[\w$\s,:]*$"),
+            end: re(r#"^\s*\}\s*from\s*['"][^'"]+['"]\s*;?\s*$"#),
+        },
+        Block {
+            start: re(r"^\s*(?:pub(?:\([\w\s:]+\))?\s+)?use\s+[\w:{},\s*]*\{[\w:{},\s*]*$"),
+            inner: re(r"^\s*[\w:{},\s*]*$"),
+            end: re(r"^\s*[\w:{},\s*]*\}\s*;\s*$"),
+        },
+        Block {
+            start: re(r"^\s*import\s*\(\s*$"),
+            inner: re(r#"^\s*(?:(?:\w+|\.)\s+)?"[^"]+"\s*$|^\s*$"#),
+            end: re(r"^\s*\)\s*$"),
+        },
+    ],
+});
+
+static PYTHON_DECLARATIONS: LazyLock<Declarations> = LazyLock::new(|| Declarations {
+    single: vec![
+        re(r"^\s*import\s+[\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*\s*$"),
+        re(r"^\s*from\s+[\w.]+\s+import\s+(?:[\w*]+(?:\s+as\s+\w+)?(?:\s*,\s*)?)+\s*$"),
+    ],
+    blocks: vec![Block {
+        start: re(r"^\s*from\s+[\w.]+\s+import\s*\(\s*$"),
+        inner: re(r"^\s*[\w\s,]*$"),
+        end: re(r"^\s*\)\s*$"),
+    }],
+});
+
+static RUBY_DECLARATIONS: LazyLock<Declarations> = LazyLock::new(|| Declarations {
+    single: vec![re(
+        r#"^\s*(?:require|require_relative|load)\s*\(?\s*['"][^'"]+['"]\s*\)?\s*$"#,
+    )],
+    blocks: Vec::new(),
+});
+
+static SHELL_DECLARATIONS: LazyLock<Declarations> = LazyLock::new(|| Declarations {
+    single: vec![re(r"^\s*(?:source|\.)\s+\S+\s*$")],
+    blocks: Vec::new(),
+});
+
+/// `text` with the lines that only declare imports (and the package or module) blanked out
+///
+/// A line goes only when the whole line is a declaration, so code on the same line as an import
+/// stays. A multi-line import goes only when it ends where its kind ends, so an unfinished one
+/// stays too
+pub(crate) fn strip_declarations(text: &str, family: Family) -> Cow<'_, str> {
+    let rules: &Declarations = match family {
+        Family::CLike => &C_LIKE_DECLARATIONS,
+        Family::Python => &PYTHON_DECLARATIONS,
+        Family::Ruby => &RUBY_DECLARATIONS,
+        Family::Shell => &SHELL_DECLARATIONS,
+        Family::Words => return Cow::Borrowed(text),
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut pending: Vec<&str> = Vec::new();
+    let mut block: Option<&Block> = None;
+
+    let blank = |out: &mut String| out.push('\n');
+
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+
+        if let Some(open) = block {
+            if open.end.is_match(content) {
+                for _ in &pending {
+                    blank(&mut out);
+                }
+
+                blank(&mut out);
+                pending.clear();
+                block = None;
+
+                continue;
+            }
+
+            if open.inner.is_match(content) {
+                pending.push(line);
+
+                continue;
+            }
+
+            // Not what the declaration looks like: it was code, keep everything
+            for held in std::mem::take(&mut pending) {
+                out.push_str(held);
+            }
+
+            block = None;
+        }
+
+        if rules.single.iter().any(|rule| rule.is_match(content)) {
+            blank(&mut out);
+
+            continue;
+        }
+
+        if let Some(open) = rules
+            .blocks
+            .iter()
+            .find(|open| open.start.is_match(content))
+        {
+            pending.push(line);
+            block = Some(open);
+
+            continue;
+        }
+
+        out.push_str(line);
+    }
+
+    for held in pending {
+        out.push_str(held);
+    }
+
+    Cow::Owned(out)
 }
 
 /// A shared run: `(rebuild start, original start, length)`
@@ -196,6 +440,7 @@ pub struct Detector {
     interner: Interner,
     originals: Vec<Doc>,
     index: HashMap<u64, Vec<(usize, usize)>>,
+    cap_hits: usize,
 }
 
 impl Default for Detector {
@@ -212,12 +457,13 @@ impl Detector {
             interner: Interner::default(),
             originals: Vec::new(),
             index: HashMap::new(),
+            cap_hits: 0,
         }
     }
 
     /// Add one original file; files that are not source code are ignored
     pub fn add_original(&mut self, path: &str, text: &str) {
-        let Some(tokens) = normalize(path, text, &mut self.interner) else {
+        let Some((tokens, _)) = normalize(path, text, &mut self.interner) else {
             return;
         };
         let fingerprints = fingerprints(&tokens);
@@ -228,6 +474,8 @@ impl Detector {
 
             if slot.len() < MAX_POSITIONS {
                 slot.push((doc, *at));
+            } else {
+                self.cap_hits += 1;
             }
         }
 
@@ -244,9 +492,15 @@ impl Detector {
         self.originals.len()
     }
 
+    /// Fingerprint positions dropped at the per-fingerprint limit
+    #[must_use]
+    pub const fn cap_hits(&self) -> usize {
+        self.cap_hits
+    }
+
     /// Compare one rebuild file with the index; the pairs found, in original file order
     pub fn compare(&mut self, path: &str, text: &str) -> Vec<ClonePair> {
-        let Some(tokens) = normalize(path, text, &mut self.interner) else {
+        let Some((tokens, weak)) = normalize(path, text, &mut self.interner) else {
             return Vec::new();
         };
         let prints = fingerprints(&tokens);
@@ -265,7 +519,11 @@ impl Detector {
                     continue;
                 }
 
-                shared.entry(doc).or_default().insert(*hash);
+                // A window that is nearly all punctuation and import words is shared by every
+                // project on a stack, so it does not raise the similarity
+                if weak_share(&weak[*at..*at + K]) <= WEAK_SHARE {
+                    shared.entry(doc).or_default().insert(*hash);
+                }
 
                 let diagonal =
                     isize::try_from(there).unwrap_or(0) - isize::try_from(*at).unwrap_or(0);
@@ -278,8 +536,17 @@ impl Detector {
 
                 measured.insert((doc, diagonal), start + len);
 
-                if len >= FAIL_RUN && distinct(&tokens[start..start + len]) < MIN_DISTINCT {
-                    continue;
+                if len >= FAIL_RUN {
+                    let span = start..start + len;
+                    let needed = if weak_share(&weak[span.clone()]) > WEAK_SHARE {
+                        MIN_DISTINCT_WEAK
+                    } else {
+                        MIN_DISTINCT
+                    };
+
+                    if distinct(&tokens[span]) < needed {
+                        continue;
+                    }
                 }
 
                 let better = runs.get(&doc).is_none_or(|best| len > best.2);
@@ -365,11 +632,30 @@ const fn extend(a: &[u32], a_at: usize, b: &[u32], b_at: usize) -> (usize, usize
 ///
 /// Both lists are `(path, text)` pairs. Files that are not source code are skipped
 #[must_use]
-pub fn detect(original: &[(String, String)], rebuild: &[(String, String)]) -> CloneReport {
+pub fn detect<P: AsRef<str>, T: AsRef<str>>(
+    original: &[(P, T)],
+    rebuild: &[(P, T)],
+) -> CloneReport {
+    detect_with(original, rebuild, &HashSet::new())
+}
+
+/// [`detect`] with the stack scaffolding of the rebuild left out of the comparison
+///
+/// A rebuild file named like tool configuration (`vite.config.ts`, `tsconfig.json`,
+/// `Dockerfile`, ...) or a short `index.*` re-export shim is not compared, since every project
+/// on the same stack writes it alike, unless its path is in `text_failed`: a scaffold file that
+/// fails the text check loses the exemption. The original's files are all indexed
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn detect_with<P: AsRef<str>, T: AsRef<str>, S: std::hash::BuildHasher>(
+    original: &[(P, T)],
+    rebuild: &[(P, T)],
+    text_failed: &HashSet<String, S>,
+) -> CloneReport {
     let mut detector = Detector::new();
 
     for (path, text) in original {
-        detector.add_original(path, text);
+        detector.add_original(path.as_ref(), text.as_ref());
     }
 
     let mut report = CloneReport {
@@ -378,14 +664,24 @@ pub fn detect(original: &[(String, String)], rebuild: &[(String, String)]) -> Cl
     };
 
     for (path, text) in rebuild {
+        let (path, text) = (path.as_ref(), text.as_ref());
+
         if family_of(path).is_none() {
             continue;
         }
 
         report.rebuild_files += 1;
+
+        if (is_scaffold_name(path) || is_shim(path, text)) && !text_failed.contains(path) {
+            report.scaffold_exempt.add(path);
+
+            continue;
+        }
+
         report.pairs.extend(detector.compare(path, text));
     }
 
+    report.position_cap_hits = detector.cap_hits();
     report.pairs.sort_by(|a, b| {
         b.similarity
             .total_cmp(&a.similarity)
@@ -584,5 +880,69 @@ mod tests {
                 .all(|pair| pair[1] - pair[0] <= super::W)
         );
         assert!(positions.first().is_some_and(|first| *first < super::W));
+    }
+
+    #[test]
+    fn import_declarations_do_not_count() {
+        let imports = (0..40)
+            .map(|n| format!("import {{ part{n} }} from './parts/part{n}';\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let multi = "import {\n  alpha,\n  beta,\n} from './x';\nuse std::{\n    fmt,\n    io,\n};\nfrom a import (\n b,\n)\n";
+        let a = format!("{imports}{multi}export const a = 1;\n");
+        let b = format!("{imports}{multi}export const b = \"two\";\n");
+
+        assert!(one(&a, &b).passed());
+        assert!(!super::strip_declarations(&a, super::Family::CLike).contains("part3"));
+
+        // Code on the same line as an import stays
+        let mixed = "import x from 'y'; function f() { return 1; }\n";
+
+        assert_eq!(
+            super::strip_declarations(mixed, super::Family::CLike),
+            mixed
+        );
+
+        // An unfinished block is code, not an import
+        let open = "import {\n  not_a_declaration(1);\n";
+
+        assert_eq!(super::strip_declarations(open, super::Family::CLike), open);
+    }
+
+    #[test]
+    fn scaffold_names_are_recognized() {
+        for name in [
+            "vite.config.ts",
+            "web/next.config.mjs",
+            "tsconfig.app.json",
+            "build.rs",
+            "Dockerfile",
+            "docker-compose.dev.yml",
+            ".eslintrc.cjs",
+            "tailwind.config.js",
+            ".env.example",
+        ] {
+            assert!(super::is_scaffold_name(name), "{name}");
+        }
+
+        for name in ["src/main.ts", "config.ts", "src/vite_helpers.ts"] {
+            assert!(!super::is_scaffold_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_mostly_punctuation_needs_more_distinct_tokens() {
+        // A long table of the same few token kinds is shared by many projects
+        let table = "f({}, [], {}, [], ());\n".repeat(8);
+
+        assert!(one(&table, &table).passed(), "{:?}", one(&table, &table));
+    }
+
+    #[test]
+    fn a_repetitive_original_records_the_position_cap() {
+        let repeated = "if (a) { run(); }\n".repeat(200);
+        let report = one(&repeated, "export const x = 1;\n");
+
+        assert!(report.position_cap_hits > 0);
     }
 }

@@ -1232,14 +1232,21 @@ pub struct SharedText {
 /// `files` are `(path, text)` pairs. At most three runs per file, longest first, in file order.
 /// Excerpts show at most six tokens and are not redacted: the caller owns that
 #[must_use]
-pub fn shared_text(files: &[(String, String)], source_texts: &[String]) -> Vec<SharedText> {
-    let docs: Vec<Doc> = files.iter().map(|(_, text)| Doc::new(text)).collect();
+pub fn shared_text<T: AsRef<str>>(
+    files: &[(String, T)],
+    source_texts: &[String],
+) -> Vec<SharedText> {
+    let docs: Vec<Doc> = files
+        .iter()
+        .map(|(_, text)| Doc::new(text.as_ref()))
+        .collect();
     let mut runs = find_runs(&docs, source_texts.iter().map(String::as_str));
     let mut found = Vec::new();
 
     runs.sort_by(|a, b| b.len.cmp(&a.len).then(a.start.cmp(&b.start)));
 
     for (index, (file, text)) in files.iter().enumerate() {
+        let text = text.as_ref();
         let doc = &docs[index];
         let mut taken: Vec<(usize, usize)> = Vec::new();
 

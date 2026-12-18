@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use super::assets::AssetReport;
 use super::deps::DependencyReport;
+pub use super::files::{Coverage, SideCoverage, SkipClass};
 use super::leak::{ForbiddenNames, LeakFinding, SharedText, redact_names};
 use super::winnow::{self, CloneReport};
 use crate::model::Usage;
@@ -25,7 +26,7 @@ pub const REPORT_JSON: &str = "report.json";
 pub const REPORT_MD: &str = "REPORT.md";
 
 /// Version of the report layout
-pub const REPORT_VERSION: u32 = 1;
+pub const REPORT_VERSION: u32 = 2;
 
 /// Most alternatives listed
 const MAX_ALTERNATIVES: usize = 5;
@@ -227,10 +228,17 @@ impl Checks {
             ));
         }
 
-        if !self.dependencies.passed() {
+        if !self.dependencies.hits.is_empty() {
             out.push(format!(
                 "dependencies: {} dependency on the original's package",
                 self.dependencies.hits.len()
+            ));
+        }
+
+        if !self.dependencies.unreadable.is_empty() {
+            out.push(format!(
+                "dependencies: {} rebuild manifest(s) could not be parsed",
+                self.dependencies.unreadable.len()
             ));
         }
 
@@ -243,7 +251,8 @@ impl Checks {
 pub struct Report {
     /// Layout version
     pub version: u32,
-    /// When the checks ran (not part of the hash)
+    /// When the checks ran (not part of the hash, so a rerun over the same material gives the
+    /// same hash)
     pub generated_at: String,
     /// Pass or fail
     pub status: Status,
@@ -285,11 +294,15 @@ pub struct Report {
     pub toggles: Vec<Toggle>,
     /// The audit's own checks
     pub checks: Checks,
+    /// What each side's files the checks read and what they left unread
+    #[serde(default)]
+    pub coverage: Coverage,
     /// Hashes of every artifact the report covers, sorted by path
     pub artifacts: Vec<FileHash>,
     /// SHA-256 over the rebuild's files (path and content hash, sorted)
     pub build_tree_sha256: String,
-    /// SHA-256 over the artifacts, the build tree, the stack summary, and the check results
+    /// SHA-256 over the canonical JSON of the whole report with this field, the sign-off, and the
+    /// time of generation left blank
     pub report_sha256: String,
     /// The sign-off, once given
     pub sign_off: Option<SignOff>,
@@ -298,25 +311,62 @@ pub struct Report {
 impl Report {
     /// The hash that identifies this report's content
     ///
-    /// Covers every artifact, the build tree, and the check results, and leaves out the time of
-    /// generation and the sign-off, so a rerun over the same material gives the same hash and a
-    /// signature does not change what was signed
+    /// The SHA-256 of the canonical JSON (sorted keys, no spaces) of the whole report with
+    /// `report_sha256`, `sign_off`, and `generated_at` blanked. Every other field is covered, so
+    /// editing any of them on disk changes the hash; a rerun over the same material gives the
+    /// same hash, and a signature does not change what was signed
     #[must_use]
     pub fn compute_sha256(&self) -> String {
-        let mut text = String::from("can-opener-provenance-v1\n");
+        let mut blank = self.clone();
 
-        for artifact in &self.artifacts {
-            let _ = writeln!(text, "{}\t{}", artifact.path, artifact.sha256);
-        }
+        blank.report_sha256.clear();
+        blank.sign_off = None;
+        blank.generated_at.clear();
 
-        let checks = serde_json::to_vec(&self.checks).unwrap_or_default();
+        let value = serde_json::to_value(&blank).unwrap_or(serde_json::Value::Null);
+        let mut text = String::from("can-opener-provenance-v2\n");
 
-        let _ = writeln!(text, "build\t{}", self.build_tree_sha256);
-        let _ = writeln!(text, "stack\t{}", sha256_hex(self.stack_summary.as_bytes()));
-        let _ = writeln!(text, "checks\t{}", sha256_hex(&checks));
-        let _ = writeln!(text, "status\t{:?}", self.status);
+        canonical_json(&value, &mut text);
 
         sha256_hex(text.as_bytes())
+    }
+}
+
+/// Write `value` as compact JSON with object keys sorted
+fn canonical_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Array(items) => {
+            out.push('[');
+
+            for (at, item) in items.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+
+                canonical_json(item, out);
+            }
+
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+
+            keys.sort();
+            out.push('{');
+
+            for (at, key) in keys.into_iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+
+                out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                out.push(':');
+                canonical_json(&map[key], out);
+            }
+
+            out.push('}');
+        }
+        other => out.push_str(&other.to_string()),
     }
 }
 
@@ -407,7 +457,7 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
                 alternative.licenses.join(", ")
             };
 
-            let _ = writeln!(out, "  - {} ({licenses})", r(&alternative.name));
+            let _ = writeln!(out, "  - {} ({})", r(&alternative.name), r(&licenses));
         }
     }
 
@@ -435,7 +485,7 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
     let _ = writeln!(
         out,
         "The Build and Verify stages received only these clean spec files and the resolved stack (`{}`). They never saw the study material.\n",
-        report.stack_summary
+        r(&report.stack_summary)
     );
 
     for file in &report.wall {
@@ -505,6 +555,23 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
         winnow::REPORT_ABOVE
     );
 
+    if clones.scaffold_exempt.count > 0 {
+        let _ = writeln!(
+            out,
+            "  - {} stack scaffolding file(s) (tool configuration, short index files) were not compared for clones; they are still checked for text, names, and dependencies{}",
+            clones.scaffold_exempt.count,
+            examples(&clones.scaffold_exempt, &r)
+        );
+    }
+
+    if clones.position_cap_hits > 0 {
+        let _ = writeln!(
+            out,
+            "  - Note: {} fingerprint position(s) of a repetitive original were not indexed",
+            clones.position_cap_hits
+        );
+    }
+
     for pair in &clones.pairs {
         let _ = writeln!(
             out,
@@ -541,7 +608,7 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
 
     let _ = writeln!(
         out,
-        "- Images: {}. {} rebuild image(s) against {} original image(s); a match is {} bits or fewer apart on a 64-bit perceptual hash; {} skipped (undecodable, tiny, or flat)",
+        "- Images: {}. {} rebuild image(s) against {} original image(s); a match is {} bits or fewer apart on a 64-bit perceptual hash; {} skipped (undecodable, tiny, or flat; listed under Coverage)",
         verdict_of(assets.passed()),
         assets.rebuild_images,
         assets.original_images,
@@ -596,6 +663,19 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
         let _ = writeln!(out, "  - `{}` depends on [name]", r(&hit.manifest));
     }
 
+    for manifest in &deps.unreadable {
+        let _ = writeln!(out, "  - `{}` could not be parsed", r(manifest));
+    }
+
+    let _ = writeln!(out, "\n## Coverage\n");
+    let _ = writeln!(
+        out,
+        "Files the checks did not read as text or images. A skip on the original's side is recorded here and does not fail the audit; any skip of a source, text, or image file on the rebuild's side does.\n"
+    );
+
+    coverage_lines(&mut out, "Original", &report.coverage.original, &r);
+    coverage_lines(&mut out, "Rebuild", &report.coverage.rebuild, &r);
+
     let _ = writeln!(out, "\n## Behavior\n");
     let _ = writeln!(out, "- Parity: {}", report.parity.headline);
 
@@ -632,7 +712,7 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
         }
     );
     let _ = writeln!(out, "- Output license: {}", report.output_license);
-    let _ = writeln!(out, "- Stack: {}", report.stack_summary);
+    let _ = writeln!(out, "- Stack: {}", r(&report.stack_summary));
 
     let _ = writeln!(out, "\n## Prompt hashes\n");
     let _ = writeln!(
@@ -669,6 +749,64 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
     let _ = writeln!(out, "Report sha256: `{}`", report.report_sha256);
 
     out
+}
+
+fn examples(class: &SkipClass, r: &dyn Fn(&str) -> String) -> String {
+    if class.examples.is_empty() {
+        return String::new();
+    }
+
+    let shown: Vec<String> = class
+        .examples
+        .iter()
+        .map(|path| format!("`{}`", r(path)))
+        .collect();
+
+    format!(" (for example {})", shown.join(", "))
+}
+
+fn coverage_lines(out: &mut String, label: &str, side: &SideCoverage, r: &dyn Fn(&str) -> String) {
+    let _ = writeln!(
+        out,
+        "- {label}: {} file(s) listed, {} read as text",
+        side.files_seen, side.files_read
+    );
+
+    let classes: [(&str, &SkipClass); 12] = [
+        ("over the size limit", &side.too_large),
+        ("binary content", &side.binary),
+        ("not read, total size cap reached", &side.truncated_by_cap),
+        ("symlinks or special files", &side.symlink),
+        ("unreadable", &side.unreadable),
+        ("images that could not be decoded", &side.unreadable_image),
+        (
+            "non-UTF-8, decoded lossily and checked",
+            &side.non_utf8_decoded_lossily,
+        ),
+        (
+            "images too small or flat to hash",
+            &side.small_or_flat_image,
+        ),
+        (
+            "images not read, image budget exhausted",
+            &side.image_budget_exhausted,
+        ),
+        (
+            "lockfiles, minified or generated files",
+            &side.machine_written,
+        ),
+        (
+            "folders left out or installed dependency folders",
+            &side.excluded_dirs,
+        ),
+        ("not text or images, not compared", &side.opaque),
+    ];
+
+    for (what, class) in classes {
+        if class.count > 0 {
+            let _ = writeln!(out, "  - {what}: {}{}", class.count, examples(class, r));
+        }
+    }
 }
 
 const fn verdict_of(passed: bool) -> &'static str {
