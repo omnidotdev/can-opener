@@ -1063,7 +1063,7 @@ fn a_build_change_after_the_audit_blocks_the_sign_off() {
     match sign_off(&mut fx.run, "Pat") {
         Err(Error::Stage { reason, .. }) => {
             assert!(reason.contains("build changed"), "{reason}");
-            assert!(reason.contains("can-opener audit"), "{reason}");
+            assert!(reason.contains("can audit"), "{reason}");
         }
         other => panic!("expected a refusal, got {other:?}"),
     }

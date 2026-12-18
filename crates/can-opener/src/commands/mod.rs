@@ -44,7 +44,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<()> {
     terms::ensure_accepted(&ctx)?;
 
     match cli.command {
-        Command::Rebuild(args) => rebuild::rebuild(&ctx, args).await,
+        Command::Open(args) => rebuild::rebuild(&ctx, args).await,
         Command::Spec(args) => rebuild::spec(&ctx, args).await,
         Command::Resume(args) => rebuild::resume(&ctx, args).await,
         Command::Status(args) => status::run(&ctx, args.run_id.as_deref()),
@@ -67,7 +67,7 @@ pub fn open_run(out: &Path, id: Option<&str>) -> CliResult<Run> {
         }),
         None => Run::latest(out)?.ok_or_else(|| {
             CliError::failed(format!(
-                "No runs found under {}. Start one with `can-opener rebuild`.",
+                "No runs found under {}. Start one with `can open`.",
                 out.display()
             ))
         }),

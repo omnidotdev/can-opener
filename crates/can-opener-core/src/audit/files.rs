@@ -284,7 +284,7 @@ impl SideCoverage {
         line(
             "images not checked",
             &self.image_budget_exhausted,
-            ": image check ran out of time; re-run `can-opener audit` on a less loaded machine",
+            ": image check ran out of time; re-run `can audit` on a less loaded machine",
         );
         line(
             "that cannot be checked (not text, not a decodable image, not a known binary type)",

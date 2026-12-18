@@ -22,7 +22,7 @@ pub fn run(_ctx: &Ctx, accept: bool) -> CliResult<()> {
         Some(acceptance) if acceptance.version == TERMS_VERSION => {
             println!("\nYou accepted these terms on {}.", acceptance.accepted_at);
         }
-        _ => println!("\nNot accepted yet. Run `can-opener terms --accept` to accept."),
+        _ => println!("\nNot accepted yet. Run `can terms --accept` to accept."),
     }
 
     Ok(())
@@ -45,7 +45,7 @@ pub fn ensure_accepted(ctx: &Ctx) -> CliResult<()> {
             }
         }
         Err(CoreError::TermsNotAccepted) => Err(CliError::failed(
-            "The terms of use have not been accepted. Run `can-opener terms --accept` to read and accept them.",
+            "The terms of use have not been accepted. Run `can terms --accept` to read and accept them.",
         )),
         Err(error) => Err(error.into()),
     }

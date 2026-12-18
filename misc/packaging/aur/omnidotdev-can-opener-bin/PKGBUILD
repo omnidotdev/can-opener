@@ -15,6 +15,6 @@ sha256sums=('SKIP'
             'SKIP')
 
 package() {
-  install -Dm755 "can-opener" "$pkgdir/usr/bin/can-opener"
+  install -Dm755 "can" "$pkgdir/usr/bin/can"
   install -Dm644 "$pkgname-$pkgver-LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

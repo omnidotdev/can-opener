@@ -666,7 +666,7 @@ mod tests {
             coverage
                 .rebuild_failures()
                 .iter()
-                .any(|line| line.contains("ran out of time; re-run `can-opener audit`"))
+                .any(|line| line.contains("ran out of time; re-run `can audit`"))
         );
 
         let mut coverage = SideCoverage::default();

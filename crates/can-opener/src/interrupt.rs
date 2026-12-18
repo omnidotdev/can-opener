@@ -98,7 +98,7 @@ pub fn install() {
         let run = current_run();
 
         match &run {
-            Some(run) => eprintln!("\nStopped. Resume with `can-opener resume {run}`."),
+            Some(run) => eprintln!("\nStopped. Resume with `can resume {run}`."),
             None => eprintln!("\nStopped."),
         }
 
