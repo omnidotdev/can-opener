@@ -86,7 +86,7 @@ const TEXT_EXTENSIONS: [&str; 34] = [
 ];
 
 /// Whether `path` is named like a source or text file, so a rebuild file of this kind that cannot
-/// be read is a failure and not an opaque asset
+/// be read is a failure and not a listed binary
 #[must_use]
 pub fn is_text_name(path: &str) -> bool {
     if super::lex::family_of(path).is_some() {
@@ -99,6 +99,52 @@ pub fn is_text_name(path: &str) -> bool {
         Some((_, ext)) => TEXT_EXTENSIONS.contains(&ext),
         None => true,
     }
+}
+
+/// Extensions of known binary types and the header each must start with (at offset 0 unless the
+/// pair says otherwise)
+const KNOWN_BINARY: [(&str, usize, &[u8]); 12] = [
+    ("woff", 0, b"wOFF"),
+    ("woff2", 0, b"wOF2"),
+    ("ttf", 0, &[0, 1, 0, 0]),
+    ("otf", 0, b"OTTO"),
+    ("wasm", 0, b"\0asm"),
+    ("pdf", 0, b"%PDF"),
+    ("zip", 0, b"PK"),
+    ("gz", 0, &[0x1f, 0x8b]),
+    ("tgz", 0, &[0x1f, 0x8b]),
+    ("tar", 257, b"ustar"),
+    ("ttc", 0, b"ttcf"),
+    ("eot", 34, &[0x4c, 0x50]),
+];
+
+/// Whether the file is named like a known binary type and starts with that type's header
+fn known_binary_header(entry: &Entry) -> bool {
+    let ext = entry
+        .rel
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some((_, at, magic)) = KNOWN_BINARY.iter().find(|(name, _, _)| *name == ext) else {
+        return false;
+    };
+    let Ok(mut file) = open_nofollow(&entry.path) else {
+        return false;
+    };
+    let mut head = Vec::new();
+
+    if file
+        .by_ref()
+        .take((*at + magic.len()) as u64)
+        .read_to_end(&mut head)
+        .is_err()
+    {
+        return false;
+    }
+
+    head.get(*at..*at + magic.len()) == Some(*magic)
 }
 
 /// Which side of the comparison a tree is
@@ -161,9 +207,17 @@ pub struct SideCoverage {
     /// Original side: dependency and generated folders left out. Rebuild side: installed
     /// dependency folders found (which fail the audit)
     pub excluded_dirs: SkipClass,
-    /// Rebuild side: files that are not named like text or images and could not be read as text
-    /// (fonts, archives, media); not compared
-    pub opaque: SkipClass,
+    /// Rebuild side: known binary files (fonts, wasm, pdf, archives) whose header matches their
+    /// type; they are not read as text and are listed, and the exact-match check covers them
+    #[serde(default)]
+    pub known_binary: SkipClass,
+    /// Rebuild side: files that are not text, not decodable images, and not a known binary type
+    /// (or a known type with the wrong header); they cannot be checked and fail the audit
+    #[serde(default)]
+    pub uncheckable: SkipClass,
+    /// Rebuild side: nested `.git` folders, which fail the audit
+    #[serde(default)]
+    pub nested_git: SkipClass,
 }
 
 impl SideCoverage {
@@ -192,8 +246,18 @@ impl SideCoverage {
             "",
         );
         line(
-            "images not checked because the image budget ran out",
+            "images not checked",
             &self.image_budget_exhausted,
+            ": image check ran out of time; re-run `can-opener audit` on a less loaded machine",
+        );
+        line(
+            "that cannot be checked (not text, not a decodable image, not a known binary type)",
+            &self.uncheckable,
+            "",
+        );
+        line(
+            "nested `.git` folders (remove them before auditing)",
+            &self.nested_git,
             "",
         );
         line(
@@ -235,6 +299,8 @@ pub struct Walked {
     pub skipped_dirs: Vec<String>,
     /// Symlinks and other non-regular entries, never read, relative to the root
     pub skipped_links: Vec<String>,
+    /// Rebuild side: `.git` entries below the root, which are walked and fail the audit
+    pub nested_git: Vec<String>,
 }
 
 /// Whether the rebuild folder `entry` holds installed dependencies or caches
@@ -254,7 +320,8 @@ fn installed_dir(entry: &ignore::DirEntry) -> bool {
 /// List the regular files under `root`; a missing root is an empty tree
 ///
 /// On the original's side dependency and generated folders are skipped by the same rules as the
-/// leak check. On the rebuild's side only `.git` is skipped, and folders of installed
+/// leak check. On the rebuild's side only the root `.git` is skipped (a nested one is walked and
+/// listed in [`Walked::nested_git`]), and folders of installed
 /// dependencies (`node_modules`, `.venv`, `__pycache__`, and `target` beside a `Cargo.toml`)
 /// are listed in [`Walked::skipped_dirs`] without being read, for the caller to fail. Nothing is
 /// followed
@@ -281,7 +348,8 @@ pub fn walk(root: &Path, side: Side) -> Result<Walked> {
                 return true;
             }
 
-            let git = entry.file_name() == ".git";
+            // Only the root `.git` is left out; a nested one is walked and fails the audit
+            let git = entry.file_name() == ".git" && entry.depth() == 1;
             let skip = match side {
                 Side::Original => excluded_dir(entry.file_name(), entry.depth()),
                 Side::Rebuild => git || installed_dir(entry),
@@ -316,16 +384,20 @@ pub fn walk(root: &Path, side: Side) -> Result<Walked> {
             continue;
         };
 
-        if kind.is_dir() {
-            continue;
-        }
-
         let rel = entry
             .path()
             .strip_prefix(root)
             .unwrap_or_else(|_| entry.path())
             .to_string_lossy()
             .replace('\\', "/");
+
+        if side == Side::Rebuild && entry.depth() > 1 && entry.file_name() == ".git" {
+            walked.nested_git.push(rel.clone());
+        }
+
+        if kind.is_dir() {
+            continue;
+        }
 
         if !kind.is_file() {
             walked.skipped_links.push(rel);
@@ -527,6 +599,10 @@ pub fn read_tree(root: &Path, side: Side) -> Result<Tree> {
         cov.excluded_dirs.add(dir);
     }
 
+    for dir in &walked.nested_git {
+        cov.nested_git.add(dir);
+    }
+
     for entry in &walked.files {
         if original && excluded_file(entry.rel.rsplit('/').next().unwrap_or(&entry.rel)) {
             cov.machine_written.add(&entry.rel);
@@ -565,11 +641,18 @@ pub fn read_tree(root: &Path, side: Side) -> Result<Tree> {
             Read::Unreadable => cov.unreadable.add(&entry.rel),
             Read::TooLarge if original => cov.too_large.add(&entry.rel),
             Read::Binary if original => cov.binary.add(&entry.rel),
-            // Images are read by the image check; other files that are not named like text
-            // (fonts, archives, media) cannot be compared as text and are listed
+            // Images are read by the image check. A known binary type with the right header is
+            // listed (the exact-match check covers it); any other file that is not named like
+            // text cannot be checked and fails
             Read::TooLarge | Read::Binary if !is_text_name(&entry.rel) => {
-                if !super::assets::is_image(&entry.rel) {
-                    cov.opaque.add(&entry.rel);
+                if super::assets::is_image(&entry.rel) {
+                    continue;
+                }
+
+                if known_binary_header(entry) {
+                    cov.known_binary.add(&entry.rel);
+                } else {
+                    cov.uncheckable.add(&entry.rel);
                 }
             }
             Read::TooLarge => cov.too_large.add(&entry.rel),
@@ -699,7 +782,9 @@ mod tests {
 
         hidden.push(0);
         std::fs::write(dir.path().join("copy.js"), &hidden).unwrap();
-        std::fs::write(dir.path().join("font.woff2"), [0_u8, 1, 2]).unwrap();
+        std::fs::write(dir.path().join("font.woff2"), b"wOF2\0\0\0\0").unwrap();
+        std::fs::write(dir.path().join("blob.dat"), [0_u8, 1, 2]).unwrap();
+        std::fs::write(dir.path().join("fake.wasm"), [0_u8, 1, 2, 3]).unwrap();
         std::fs::write(
             dir.path().join("big.json"),
             vec![b'a'; usize::try_from(super::MAX_REBUILD_FILE_BYTES).unwrap() + 1],
@@ -712,7 +797,8 @@ mod tests {
 
         assert_eq!(cov.binary.examples, ["copy.js"]);
         assert_eq!(cov.too_large.examples, ["big.json"]);
-        assert_eq!(cov.opaque.examples, ["font.woff2"]);
+        assert_eq!(cov.known_binary.examples, ["font.woff2"]);
+        assert_eq!(cov.uncheckable.examples, ["blob.dat", "fake.wasm"]);
         assert_eq!(cov.non_utf8_decoded_lossily.examples, ["latin.txt"]);
         assert_eq!(tree.files.len(), 1);
 
@@ -722,6 +808,7 @@ mod tests {
         assert!(failures.contains("size limit"), "{failures}");
         assert!(!failures.contains("latin"), "{failures}");
         assert!(!failures.contains("font"), "{failures}");
+        assert!(failures.contains("cannot be checked"), "{failures}");
     }
 
     #[test]

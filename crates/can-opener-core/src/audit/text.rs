@@ -49,8 +49,9 @@ const BARE_DOCUMENTS: [&str; 13] = [
     "thanks",
 ];
 
-/// Data files that are manifests or tool settings, written alike by every project on a stack
-const DATA_SKIPPED: [&str; 14] = [
+/// Data files at the rebuild's root that are manifests or tool settings, written alike by every
+/// project on a stack; elsewhere a data file is always compared
+const DATA_SKIPPED: [&str; 13] = [
     "package.json",
     "package-lock.json",
     "composer.json",
@@ -63,12 +64,21 @@ const DATA_SKIPPED: [&str; 14] = [
     "rustfmt.toml",
     "clippy.toml",
     "renovate.json",
-    "tsconfig.json",
     "components.json",
 ];
 
-/// Folders whose data files are tool settings
-const DATA_FOLDERS: [&str; 5] = [".github", ".vscode", ".circleci", ".gitlab", ".idea"];
+/// Root manifests whose prose fields are still compared
+const MANIFESTS: [&str; 3] = ["package.json", "cargo.toml", "pyproject.toml"];
+
+/// Keys of a manifest that hold prose about the project
+const PROSE_KEYS: [&str; 6] = [
+    "description",
+    "keywords",
+    "homepage",
+    "summary",
+    "title",
+    "tagline",
+];
 
 static TEXT_NODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r">([^<>]{3,})<").expect("static pattern"));
@@ -131,10 +141,10 @@ pub fn text_of<'a>(path: &str, text: &'a str) -> Option<Cow<'a, str>> {
         parts.extend(markup_text(text));
     } else if DATA.contains(&ext.as_str()) {
         if data_skipped(path) {
-            return None;
+            parts.extend(manifest_prose(path, &ext, text));
+        } else {
+            parts.extend(data_strings(&ext, text));
         }
-
-        parts.extend(data_strings(&ext, text));
     } else {
         let family = family_of(path)?;
 
@@ -153,15 +163,71 @@ pub fn text_of<'a>(path: &str, text: &'a str) -> Option<Cow<'a, str>> {
     (!parts.is_empty()).then(|| Cow::Owned(parts.join("\n")))
 }
 
+/// Whether a data file is a root manifest or tool setting that is left out of the text check:
+/// only a file at the root of the tree, or a workflow directly under `.github/workflows`
 fn data_skipped(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase();
 
-    DATA_SKIPPED.contains(&name.as_str())
-        || is_scaffold_name(path)
-        || name.starts_with("docker-compose")
-        || path
-            .split('/')
-            .any(|part| DATA_FOLDERS.contains(&part.to_ascii_lowercase().as_str()))
+    if let Some(rest) = lower.strip_prefix(".github/workflows/") {
+        return !rest.contains('/');
+    }
+
+    !lower.contains('/')
+        && (DATA_SKIPPED.contains(&lower.as_str())
+            || is_scaffold_name(&lower)
+            || lower.starts_with("docker-compose"))
+}
+
+fn collect_prose_json(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                if PROSE_KEYS.contains(&key.as_str()) {
+                    let mut found = Vec::new();
+
+                    collect_json(item, &mut found);
+
+                    if item.is_array() {
+                        out.push(found.join(" "));
+                    } else {
+                        out.extend(found);
+                    }
+                } else if item.is_object() {
+                    collect_prose_json(item, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_prose_json(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `description`, `keywords`, `homepage`, and similar prose fields of a root manifest
+fn manifest_prose(path: &str, ext: &str, text: &str) -> Vec<String> {
+    if !MANIFESTS.contains(&path.to_ascii_lowercase().as_str()) {
+        return Vec::new();
+    }
+
+    let value = match ext {
+        "json" => serde_json::from_str::<serde_json::Value>(text).ok(),
+        "toml" => toml::from_str::<toml::Value>(text)
+            .ok()
+            .and_then(|value| serde_json::to_value(value).ok()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+
+    if let Some(value) = value {
+        collect_prose_json(&value, &mut out);
+    }
+
+    out.retain(|found| keep(found));
+
+    out
 }
 
 /// Visible text nodes and descriptive attributes of markup
@@ -452,12 +518,7 @@ mod tests {
 
     #[test]
     fn manifests_and_ci_files_are_not_text() {
-        for path in [
-            "package.json",
-            "a/tsconfig.json",
-            ".github/workflows/ci.yml",
-            "vite.config.json",
-        ] {
+        for path in ["package.json", ".github/workflows/ci.yml", "tsconfig.json"] {
             assert!(
                 text_of(path, r#"{"scripts": {"build": "tsc && vite build"}}"#).is_none(),
                 "{path}"
@@ -465,5 +526,26 @@ mod tests {
         }
 
         assert!(text_of("locales/en.json", r#"{"a": "Two words"}"#).is_some());
+
+        // Nested manifests and settings are compared
+        for path in [
+            "a/tsconfig.json",
+            "src/package.json",
+            ".github/x.json",
+            ".github/workflows/sub/ci.yml",
+        ] {
+            assert!(
+                text_of(path, r#"{"scripts": {"build": "tsc && vite build"}}"#).is_some(),
+                "{path}"
+            );
+        }
+
+        let manifest = text_of(
+            "package.json",
+            r#"{"name": "x", "description": "A tool that does the thing", "keywords": ["fast", "small"]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(manifest, "A tool that does the thing\nfast small");
     }
 }

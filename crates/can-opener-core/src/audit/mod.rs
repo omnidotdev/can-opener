@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod deps;
 pub mod files;
+pub mod identical;
 pub mod leak;
 pub mod lex;
 pub mod report;
@@ -80,6 +81,8 @@ pub fn verify_report(run: &Run) -> Result<Report> {
 ///
 /// Returns [`Error::Stage`] naming what is wrong, and an I/O error when a file cannot be read
 pub fn verify_signed(run: &Run) -> Result<()> {
+    run.require_attested()?;
+
     let report = verify_report(run)?;
 
     if report.status != Status::Pass {
@@ -109,10 +112,13 @@ pub fn verify_signed(run: &Run) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Stage`] when the audit has not passed, `name` is empty, over 200 characters,
+/// Returns [`Error::Blocked`] when an attestation is missing, [`Error::Stage`] when the audit has
+/// not passed, `name` is empty, over 200 characters,
 /// or holds control characters, or the report or the build no longer match what the audit
 /// recorded, and an I/O error when the files cannot be written
 pub fn sign_off(run: &mut Run, name: &str) -> Result<Report> {
+    run.require_attested()?;
+
     let name = name.trim();
 
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {

@@ -203,10 +203,28 @@ fn hash_window(tokens: &[u32]) -> u64 {
 }
 
 /// Tools whose configuration files are scaffolding
-const CONFIGS: [&str; 13] = [
+const CONFIGS: [&str; 15] = [
     "vite", "next", "nuxt", "svelte", "astro", "tailwind", "postcss", "eslint", "prettier", "jest",
-    "vitest", "babel", "webpack",
+    "vitest", "babel", "webpack", "rollup", "tsup",
 ];
+
+/// Extensions of script configuration files
+const CONFIG_EXTENSIONS: [&str; 6] = ["js", "cjs", "mjs", "ts", "mts", "cts"];
+
+/// Extensions a `.<tool>rc` file may carry
+const RC_EXTENSIONS: [&str; 7] = ["json", "json5", "js", "cjs", "mjs", "yaml", "yml"];
+
+/// Tools with an rc file
+const RC_TOOLS: [&str; 4] = ["eslint", "prettier", "babel", "stylelint"];
+
+/// Most lines of a scaffold file that is left out of the comparison
+const SCAFFOLD_MAX_LINES: usize = 200;
+
+/// Most bytes of a scaffold file that is left out of the comparison
+const SCAFFOLD_MAX_BYTES: usize = 8 * 1024;
+
+/// Most bytes of a re-export shim
+const SHIM_MAX_BYTES: usize = 2 * 1024;
 
 fn has_extension(name: &str, ext: &str) -> bool {
     std::path::Path::new(name)
@@ -214,35 +232,58 @@ fn has_extension(name: &str, ext: &str) -> bool {
         .is_some_and(|found| found.eq_ignore_ascii_case(ext))
 }
 
+fn config_of(name: &str, tools: &[&str]) -> bool {
+    CONFIG_EXTENSIONS.iter().any(|ext| {
+        name.strip_suffix(&format!(".{ext}"))
+            .and_then(|stem| stem.strip_suffix(".config"))
+            .is_some_and(|tool| tools.contains(&tool))
+    })
+}
+
 /// Whether a path names stack scaffolding: tool configuration that every project on a stack
 /// writes alike
+///
+/// Only exact names count: `<tool>.config.<script extension>` for the known tools, `.<tool>rc`
+/// with an optional data or script extension, `tsconfig*.json`, `Dockerfile`, and a few others
 #[must_use]
 pub fn is_scaffold_name(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
 
-    CONFIGS.iter().any(|tool| {
-        name.strip_prefix(tool)
-            .is_some_and(|rest| rest.starts_with(".config.") || rest.starts_with("rc"))
-            || name
-                .strip_prefix(&format!(".{tool}"))
-                .is_some_and(|rest| rest.starts_with("rc"))
-    }) || name.starts_with("rollup.config.")
-        || name.starts_with("vitest.workspace.")
+    config_of(&name, &CONFIGS)
+        || (name.starts_with("vitest.workspace.")
+            && CONFIG_EXTENSIONS
+                .iter()
+                .any(|ext| has_extension(&name, ext)))
+        || RC_TOOLS.iter().any(|tool| {
+            let rc = format!(".{tool}rc");
+
+            name == rc
+                || name
+                    .strip_prefix(&format!("{rc}."))
+                    .is_some_and(|ext| RC_EXTENSIONS.contains(&ext))
+        })
         || (name.starts_with("tsconfig") && has_extension(&name, "json"))
         || name == "jsconfig.json"
         || name == "build.rs"
-        || name.starts_with("dockerfile")
+        || name == "dockerfile"
+        || name.starts_with("dockerfile.")
         || (name.starts_with("docker-compose")
             && (has_extension(&name, "yml") || has_extension(&name, "yaml")))
         || name == ".env.example"
         || name == "setup.cfg"
 }
 
-/// Whether a file is a re-export shim: `index.*` of fewer than 20 lines
+/// Whether a scaffold-named file is small enough to be left out of the comparison: under 200
+/// lines and 8 KB
+fn scaffold_sized(text: &str) -> bool {
+    text.lines().count() < SCAFFOLD_MAX_LINES && text.len() < SCAFFOLD_MAX_BYTES
+}
+
+/// Whether a file is a re-export shim: `index.*` of fewer than 20 lines and 2 KB
 fn is_shim(path: &str, text: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
 
-    name.starts_with("index.") && text.lines().count() < 20
+    name.starts_with("index.") && text.lines().count() < 20 && text.len() < SHIM_MAX_BYTES
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -672,13 +713,36 @@ pub fn detect_with<P: AsRef<str>, T: AsRef<str>, S: std::hash::BuildHasher>(
 
         report.rebuild_files += 1;
 
-        if (is_scaffold_name(path) || is_shim(path, text)) && !text_failed.contains(path) {
-            report.scaffold_exempt.add(path);
+        let pairs = detector.compare(path, text);
+        let candidate = ((is_scaffold_name(path) && scaffold_sized(text)) || is_shim(path, text))
+            && !text_failed.contains(path);
+
+        if candidate {
+            // An exempt file still fails when it shares a long run with the original file of the
+            // same name
+            let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            let copied: Vec<ClonePair> = pairs
+                .into_iter()
+                .filter(|pair| {
+                    pair.longest_run >= FAIL_RUN
+                        && pair
+                            .original_file
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|other| other.to_ascii_lowercase() == name)
+                })
+                .collect();
+
+            if copied.is_empty() {
+                report.scaffold_exempt.add(path);
+            } else {
+                report.pairs.extend(copied);
+            }
 
             continue;
         }
 
-        report.pairs.extend(detector.compare(path, text));
+        report.pairs.extend(pairs);
     }
 
     report.position_cap_hits = detector.cap_hits();

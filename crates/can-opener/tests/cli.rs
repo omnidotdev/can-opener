@@ -610,7 +610,10 @@ fn sign_off_needs_a_name_and_a_passed_audit() {
 
     env.accept();
 
-    let run = fixture_run(&env.out);
+    let mut run = fixture_run(&env.out);
+
+    run.record_attestation(Attestation::confirm(AttestationKind::Standard))
+        .unwrap();
 
     env.cmd()
         .args(["sign-off", &run.state.id])
@@ -631,7 +634,10 @@ fn audit_needs_verify_first() {
 
     env.accept();
 
-    let run = fixture_run(&env.out);
+    let mut run = fixture_run(&env.out);
+
+    run.record_attestation(Attestation::confirm(AttestationKind::Standard))
+        .unwrap();
 
     env.cmd()
         .args(["audit", &run.state.id])

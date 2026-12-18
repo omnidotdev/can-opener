@@ -13,11 +13,12 @@ use std::path::{Path, PathBuf};
 use crate::audit::assets::{self, AssetReport, Budget};
 use crate::audit::deps;
 use crate::audit::files::{self, Coverage, Entry, PROVENANCE_FILE, Side, read_bytes, read_tree};
+use crate::audit::identical;
 use crate::audit::leak::{self, ForbiddenNames, redact_names};
 use crate::audit::report::{
-    AlternativeInfo, AttestationInfo, BuildSummary, Checks, FileHash, FilterSummary, NamesReport,
-    ParitySummary, REPORT_JSON, REPORT_MD, REPORT_VERSION, Report, StageModels, Status, TargetInfo,
-    TextReport, TurnHash, render, tree_sha256,
+    AlternativeInfo, AttestationInfo, BuildSummary, Checks, FileHash, FilterSummary,
+    IdenticalReport, NamesReport, ParitySummary, REPORT_JSON, REPORT_MD, REPORT_VERSION, Report,
+    StageModels, Status, TargetInfo, TextReport, TurnHash, render, tree_sha256,
 };
 use crate::audit::text::{Exempt, rebuild_exemption, text_of};
 use crate::audit::winnow;
@@ -63,10 +64,13 @@ fn stage_error(reason: impl Into<String>) -> Error {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Stage`] when Verify is not done or a report input is missing,
+/// Returns [`Error::Blocked`] when an attestation is missing (the audit does not start),
+/// [`Error::Stage`] when Verify is not done or a report input is missing,
 /// [`Error::Sandbox`] when the build folder holds symlinks or hard links,
 /// [`Error::AuditFailed`] when a check fails (the report is still written), and an I/O error
 pub fn run(run: &mut Run) -> Result<AuditOutcome> {
+    run.require_attested()?;
+
     if !run.state.completed.contains(&Stage::Verify) {
         return Err(stage_error("Verify is not done; run it first"));
     }
@@ -153,7 +157,7 @@ fn copy_provenance(build: &Path, markdown: &Path) -> Result<()> {
 
 /// Run every check over the rebuild and the original's material
 ///
-/// The rebuild is read whole: nothing is left out of it but `.git`, and a file that cannot be
+/// The rebuild is read whole: nothing is left out of it but the root `.git`, and a file that cannot be
 /// read is recorded in the coverage, which fails the audit. The original's side may skip files
 /// (recorded)
 fn run_checks(
@@ -230,16 +234,18 @@ fn run_checks(
     let rebuild_images = files::walk(build, Side::Rebuild)?;
     let original_scan = assets::scan_entries(
         &original_images.files,
-        &mut Budget::standard(),
+        &mut Budget::for_images(count_images(&original_images.files)),
         &mut original.coverage,
     );
     let mut rebuild_coverage = rebuild.coverage;
     let rebuild_scan = assets::scan_entries(
         &rebuild_images.files,
-        &mut Budget::standard(),
+        &mut Budget::for_images(count_images(&rebuild_images.files)),
         &mut rebuild_coverage,
     );
     let assets: AssetReport = assets::compare_scans(&original_scan, &rebuild_scan);
+
+    let identical = identical_check(run, &rebuild_images.files, expected.as_ref())?;
 
     let mut found = leak::check_texts(&rebuild.files, names, canaries);
 
@@ -263,6 +269,7 @@ fn run_checks(
             text,
             assets,
             names: names_report,
+            identical,
             dependencies,
         },
         Coverage {
@@ -270,6 +277,40 @@ fn run_checks(
             rebuild: rebuild_coverage,
         },
     ))
+}
+
+/// Every file of the original's material, whatever its type, against every rebuild file
+fn identical_check(
+    run: &Run,
+    rebuild_files: &[Entry],
+    expected: Option<&post::Expected>,
+) -> Result<IdenticalReport> {
+    let study = run.dir(Stage::Study)?;
+    let mut original = if matches!(run.state.target, Target::Repo { .. }) {
+        files::walk(&study.join("source"), Side::Rebuild)?.files
+    } else {
+        let mut all = files::walk(&study.join("pages"), Side::Rebuild)?.files;
+
+        all.extend(files::walk(&study.join("assets"), Side::Rebuild)?.files);
+        all
+    };
+    let canonical: Vec<&str> = expected.map_or_else(Vec::new, |canon| {
+        let mut texts = vec![canon.license.as_str(), canon.notice.as_str()];
+
+        texts.extend(canon.community.iter().map(|(_, content)| content.as_str()));
+        texts
+    });
+
+    original.sort_by(|a, b| a.rel.cmp(&b.rel));
+
+    Ok(identical::compare(&original, rebuild_files, &canonical))
+}
+
+fn count_images(entries: &[Entry]) -> usize {
+    entries
+        .iter()
+        .filter(|entry| assets::is_image(&entry.rel))
+        .count()
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T> {

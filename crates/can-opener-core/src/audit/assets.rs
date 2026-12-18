@@ -45,6 +45,12 @@ const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Longest time spent reading and hashing the images of one side
 const MAX_WALL: Duration = Duration::from_secs(120);
 
+/// Time added per image
+const WALL_PER_IMAGE: Duration = Duration::from_millis(50);
+
+/// Longest wall time of any image budget
+const MAX_WALL_CEILING: Duration = Duration::from_secs(15 * 60);
+
 /// Note added to every report that covers SVG files
 pub const SVG_NOTE: &str = "SVG files are compared as path data text, not rasterized";
 
@@ -226,10 +232,17 @@ impl Budget {
         }
     }
 
-    /// The default budget: 512 MB and two minutes per side
+    /// The default budget for `images` files: 512 MB, and 120 seconds plus 50 ms per image up to
+    /// 15 minutes, per side
     #[must_use]
-    pub fn standard() -> Self {
-        Self::new(MAX_TOTAL_BYTES, MAX_WALL)
+    pub fn for_images(images: usize) -> Self {
+        let wall = MAX_WALL
+            .saturating_add(
+                WALL_PER_IMAGE.saturating_mul(u32::try_from(images).unwrap_or(u32::MAX)),
+            )
+            .min(MAX_WALL_CEILING);
+
+        Self::new(MAX_TOTAL_BYTES, wall)
     }
 
     fn exhausted(&self) -> bool {
@@ -642,7 +655,7 @@ mod tests {
             coverage
                 .rebuild_failures()
                 .iter()
-                .any(|line| line.contains("image budget"))
+                .any(|line| line.contains("ran out of time; re-run `can-opener audit`"))
         );
 
         let mut coverage = SideCoverage::default();
@@ -653,6 +666,21 @@ mod tests {
             0
         );
         assert_eq!(coverage.image_budget_exhausted.count, 3);
+    }
+
+    #[test]
+    fn the_image_time_cap_scales_with_the_count_and_has_a_ceiling() {
+        use super::Budget;
+
+        let span = |images| {
+            Budget::for_images(images)
+                .deadline
+                .saturating_duration_since(std::time::Instant::now())
+        };
+
+        assert!(span(0) <= std::time::Duration::from_secs(120));
+        assert!(span(10_000) > std::time::Duration::from_secs(600));
+        assert!(span(10_000_000) <= std::time::Duration::from_secs(900));
     }
 
     #[test]

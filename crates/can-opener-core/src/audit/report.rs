@@ -178,6 +178,17 @@ pub struct NamesReport {
     pub findings: Vec<LeakFinding>,
 }
 
+/// Byte-identical file results
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdenticalReport {
+    /// Rebuild files hashed and compared
+    pub rebuild_files: usize,
+    /// Original files hashed
+    pub original_files: usize,
+    /// Rebuild files that are exactly an original file, by rebuild path
+    pub matches: Vec<String>,
+}
+
 /// Every check result
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Checks {
@@ -189,6 +200,9 @@ pub struct Checks {
     pub assets: AssetReport,
     /// Forbidden names and markers
     pub names: NamesReport,
+    /// Rebuild files that are byte for byte an original file
+    #[serde(default)]
+    pub identical: IdenticalReport,
     /// Dependency on the original's package
     pub dependencies: DependencyReport,
 }
@@ -218,6 +232,13 @@ impl Checks {
             out.push(format!(
                 "assets: {} image match(es)",
                 self.assets.matches.len()
+            ));
+        }
+
+        if !self.identical.matches.is_empty() {
+            out.push(format!(
+                "identical files: {} rebuild file(s) are byte for byte an original file",
+                self.identical.matches.len()
             ));
         }
 
@@ -644,6 +665,21 @@ pub fn render(report: &Report, names: &ForbiddenNames, canaries: &[String]) -> S
         let _ = writeln!(out, "  - `{}`: {}", r(&finding.file), r(&finding.excerpt));
     }
 
+    let identical = &report.checks.identical;
+
+    let _ = writeln!(
+        out,
+        "- Identical files: {}. {} rebuild file(s) against {} original file(s) by SHA-256 (files under {} bytes and canonical license texts are left out)",
+        verdict_of(identical.matches.is_empty()),
+        identical.rebuild_files,
+        identical.original_files,
+        super::identical::MIN_BYTES
+    );
+
+    for path in &identical.matches {
+        let _ = writeln!(out, "  - `{}` is [original file]", r(path));
+    }
+
     let deps = &report.checks.dependencies;
     let scope = if deps.original_is_package {
         "the original is a package"
@@ -772,7 +808,7 @@ fn coverage_lines(out: &mut String, label: &str, side: &SideCoverage, r: &dyn Fn
         side.files_seen, side.files_read
     );
 
-    let classes: [(&str, &SkipClass); 12] = [
+    let classes: [(&str, &SkipClass); 14] = [
         ("over the size limit", &side.too_large),
         ("binary content", &side.binary),
         ("not read, total size cap reached", &side.truncated_by_cap),
@@ -788,7 +824,7 @@ fn coverage_lines(out: &mut String, label: &str, side: &SideCoverage, r: &dyn Fn
             &side.small_or_flat_image,
         ),
         (
-            "images not read, image budget exhausted",
+            "images not read, image check ran out of time",
             &side.image_budget_exhausted,
         ),
         (
@@ -799,7 +835,12 @@ fn coverage_lines(out: &mut String, label: &str, side: &SideCoverage, r: &dyn Fn
             "folders left out or installed dependency folders",
             &side.excluded_dirs,
         ),
-        ("not text or images, not compared", &side.opaque),
+        (
+            "known binary files (fonts, wasm, pdf, archives), compared by SHA-256 only",
+            &side.known_binary,
+        ),
+        ("cannot be checked", &side.uncheckable),
+        ("nested .git folders", &side.nested_git),
     ];
 
     for (what, class) in classes {

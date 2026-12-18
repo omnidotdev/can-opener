@@ -307,7 +307,10 @@ fn fixture() -> Fixture {
         ],
         terms_version: TERMS_VERSION.to_owned(),
         terms_accepted_at: "2026-12-01T00:00:00Z".to_owned(),
-        attestations: vec![Attestation::confirm(AttestationKind::Standard)],
+        attestations: vec![
+            Attestation::confirm(AttestationKind::Standard),
+            Attestation::confirm(AttestationKind::OpenSourceTarget),
+        ],
         created_at: "2026-12-17T15:30:00Z".to_owned(),
         sign_off: None,
     };
@@ -951,7 +954,9 @@ fn same_stack_scaffolds_do_not_fail_but_copied_bodies_do() {
         .map(|n| format!("import {{ part{n} }} from './parts/part{n}';\n"))
         .collect::<Vec<_>>()
         .concat();
-    let config = "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nexport default defineConfig({\n  plugins: [react()],\n  server: { port: 3000, open: true },\n  build: { outDir: 'dist', sourcemap: true },\n  resolve: { alias: { '@': '/src' } },\n  test: { globals: true, environment: 'jsdom' },\n});\n";
+    let config =
+        "import { defineConfig } from 'vite';\nexport default defineConfig({ plugins: [] });\n";
+    let rebuild_config = "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nexport default defineConfig({ plugins: [react()] });\n";
     let mut fx = fixture();
 
     put(fx.root(), "study/source/vite.config.ts", config);
@@ -960,7 +965,7 @@ fn same_stack_scaffolds_do_not_fail_but_copied_bodies_do() {
         "study/source/src/app.ts",
         format!("{imports}export const a = 1;\n"),
     );
-    fx.rebuild("vite.config.ts", config);
+    fx.rebuild("vite.config.ts", rebuild_config);
     fx.rebuild("src/app.ts", format!("{imports}export const b = 2;\n"));
 
     let outcome = fx.audit().unwrap();
@@ -1203,4 +1208,282 @@ fn markup_text_is_extracted_and_interpolation_splits_nodes() {
 
     assert!(jsx.contains("Hello"));
     assert!(jsx.contains("new messages"));
+}
+
+fn has(failures: &[String], start: &str) -> bool {
+    failures.iter().any(|f| f.starts_with(start))
+}
+
+const FONT_HEAD: &[u8] = b"wOF2\0\0\0\0";
+
+fn font_bytes() -> Vec<u8> {
+    let mut bytes = FONT_HEAD.to_vec();
+
+    bytes.extend((0..400_u32).map(|n| u8::try_from(n * 7 % 251).unwrap()));
+    bytes
+}
+
+#[test]
+fn a_copied_font_fails_by_sha256_and_is_reported_without_the_original_path() {
+    let mut fx = fixture();
+
+    // A font of the rebuild's own is listed and passes
+    let mut own = FONT_HEAD.to_vec();
+
+    own.extend(std::iter::repeat_n(9_u8, 300));
+    fx.rebuild("public/own.woff2", own);
+
+    let outcome = fx.audit().unwrap();
+
+    assert_eq!(
+        outcome.report.coverage.rebuild.known_binary.examples,
+        ["public/own.woff2"]
+    );
+
+    put(
+        fx.root(),
+        "study/source/assets/orig-secret-name.woff2",
+        font_bytes(),
+    );
+    fx.rebuild("public/font.woff2", font_bytes());
+
+    let (report, failures) = failed(fx.audit());
+    let markdown = std::fs::read_to_string(report).unwrap();
+
+    assert!(has(&failures, "identical files"), "{failures:?}");
+    assert!(markdown.contains("`public/font.woff2` is [original file]"));
+    assert!(
+        markdown
+            .lines()
+            .filter(|line| line.contains("[original file]"))
+            .all(|line| !line.contains("orig-secret-name"))
+    );
+    assert!(
+        !failures
+            .iter()
+            .any(|line| line.contains("orig-secret-name"))
+    );
+}
+
+#[test]
+fn a_copied_wasm_module_fails() {
+    let mut fx = fixture();
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+
+    wasm.extend((0..300_u32).map(|n| u8::try_from(n % 200).unwrap()));
+    put(fx.root(), "study/source/native/mod.wasm", &wasm);
+    fx.rebuild("public/mod.wasm", &wasm);
+
+    assert!(has(&failed(fx.audit()).1, "identical files"));
+}
+
+#[test]
+fn an_identical_file_of_any_kind_fails_but_tiny_files_and_licenses_do_not() {
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/data/blob.txt", "tiny");
+    fx.rebuild("data/blob.txt", "tiny");
+    put(
+        fx.root(),
+        "study/source/LICENSE",
+        crate::license::text("MIT", "Someone", "2001"),
+    );
+    fx.rebuild(
+        "LICENSE",
+        crate::license::text("MIT", "Other Person", "2026"),
+    );
+
+    fx.audit().unwrap();
+
+    let body = "plain words ".repeat(30);
+
+    put(fx.root(), "study/source/notes/a.txt", &body);
+    fx.rebuild("notes/b.txt", &body);
+
+    assert!(has(&failed(fx.audit()).1, "identical files"));
+}
+
+#[test]
+fn an_unknown_binary_or_oversize_unknown_file_is_uncheckable_and_fails() {
+    let mut fx = fixture();
+
+    fx.rebuild("public/blob.bin", [0_u8, 1, 2, 3, 4, 5]);
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(
+        failures.iter().any(|f| f.contains("cannot be checked")),
+        "{failures:?}"
+    );
+
+    // A known type with the wrong header does not pass either
+    let mut fx = fixture();
+
+    fx.rebuild("public/fake.pdf", [0_u8, 1, 2, 3, 4, 5]);
+
+    assert!(
+        failed(fx.audit())
+            .1
+            .iter()
+            .any(|f| f.contains("cannot be checked"))
+    );
+
+    // A text-ish file with an unusual extension over 8 MB
+    let mut fx = fixture();
+
+    fx.rebuild("data/x.dat", vec![b'a'; 9 * 1024 * 1024]);
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(
+        failures.iter().any(|f| f.contains("cannot be checked")),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn a_long_copied_body_in_a_scaffold_named_file_fails() {
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/vite.config.ts", program(1));
+    fx.rebuild("vite.config.ts", format!("// local\n{}", program(1)));
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(has(&failures, "code clones"), "{failures:?}");
+}
+
+#[test]
+fn a_large_scaffold_named_file_is_not_exempt() {
+    let mut fx = fixture();
+    let mut body = String::new();
+
+    for n in 0..260 {
+        body.push_str(&["const v", &n.to_string(), " = 1;\n"].concat());
+    }
+
+    fx.rebuild("vite.config.ts", format!("{}{}", program(2), body));
+    put(fx.root(), "study/source/src/other.js", program(2));
+
+    assert!(has(&failed(fx.audit()).1, "code clones"));
+}
+
+#[test]
+fn loose_name_prefixes_are_not_scaffolding() {
+    use crate::audit::winnow::is_scaffold_name;
+
+    for name in [
+        "vite.config.ts",
+        "sub/eslint.config.mjs",
+        ".eslintrc",
+        ".eslintrc.json",
+        ".prettierrc.yaml",
+        "Dockerfile",
+        "Dockerfile.prod",
+    ] {
+        assert!(is_scaffold_name(name), "{name}");
+    }
+
+    for name in [
+        "rcfile.js",
+        "viterc.ts",
+        "vite.config.helpers.ts",
+        "vite.configuration.js",
+        "next.config.data.json",
+        "dockerfile-notes.md",
+        "nextrc",
+        "unknown.config.js",
+    ] {
+        assert!(!is_scaffold_name(name), "{name}");
+    }
+}
+
+#[test]
+fn a_shim_of_huge_lines_is_not_exempt() {
+    let mut fx = fixture();
+    let padding = " ".repeat(5);
+    let shim = program(1)
+        .lines()
+        .take(19)
+        .fold(String::new(), |mut out, line| {
+            out.extend([line, " // ", &"x".repeat(150), &padding, "\n"]);
+            out
+        });
+
+    assert!(shim.lines().count() < 20 && shim.len() > 2048);
+
+    fx.rebuild("src/index.js", &shim);
+
+    assert!(has(&failed(fx.audit()).1, "code clones"));
+}
+
+#[test]
+fn copied_text_in_nested_manifests_and_settings_fails() {
+    for path in ["src/copy/package.json", ".github/x.json"] {
+        let mut fx = fixture();
+
+        fx.rebuild(path, format!("{{\"note\": \"{GUIDE}\"}}"));
+
+        assert!(text_failure(&failed(fx.audit()).1), "{path}");
+    }
+}
+
+#[test]
+fn a_copied_root_manifest_description_fails() {
+    let mut fx = fixture();
+
+    put(
+        fx.root(),
+        "study/source/package.json",
+        format!("{{\"name\": \"widget-lib\", \"description\": \"{GUIDE}\"}}"),
+    );
+    fx.rebuild(
+        "package.json",
+        format!("{{\"name\": \"gizmo\", \"description\": \"{GUIDE}\"}}"),
+    );
+
+    assert!(text_failure(&failed(fx.audit()).1));
+}
+
+#[test]
+fn a_nested_git_folder_fails_and_the_root_one_is_ignored() {
+    let mut fx = fixture();
+
+    fx.rebuild(".git/HEAD", "ref: refs/heads/main\n");
+    fx.audit().unwrap();
+
+    fx.rebuild("vendor/lib/.git/HEAD", "ref: refs/heads/main\n");
+
+    let (_, failures) = failed(fx.audit());
+
+    assert!(
+        failures.iter().any(|f| f.contains("nested `.git`")),
+        "{failures:?}"
+    );
+    assert!(!fx.run.state.completed.contains(&Stage::Audit));
+}
+
+#[test]
+fn the_audit_needs_attestations_and_records_them() {
+    let mut fx = fixture();
+    let outcome = fx.audit().unwrap();
+
+    assert_eq!(outcome.report.attestations.len(), 2);
+
+    let mut fx = fixture();
+
+    fx.run.state.attestations.clear();
+
+    assert!(matches!(fx.audit(), Err(Error::Blocked(_))));
+    assert!(!fx.root().join("audit/report.json").exists());
+
+    let mut fx = fixture();
+
+    fx.audit().unwrap();
+    fx.run.state.attestations.clear();
+
+    assert!(matches!(
+        sign_off(&mut fx.run, "Brian"),
+        Err(Error::Blocked(_))
+    ));
 }
