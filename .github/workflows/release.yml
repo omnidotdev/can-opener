@@ -248,8 +248,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Require the crates.io token
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is not set, so the crates cannot be published. Add it as a repository secret and re-run."
+            exit 1
+          fi
       - name: Publish can-opener-core, then can-opener
-        if: env.CARGO_REGISTRY_TOKEN != ''
         run: |
           set -euo pipefail
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
