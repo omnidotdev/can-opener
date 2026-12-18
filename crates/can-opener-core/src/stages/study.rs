@@ -208,6 +208,9 @@ pub async fn run_web(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutc
     run.require_attested()?;
 
     let (start, guard) = web_target(run)?;
+
+    guard.check_host(&start).await.map_err(stage_error)?;
+
     let assets = run.dir(Stage::Study)?.join(ASSETS_DIR);
     let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
     let session =

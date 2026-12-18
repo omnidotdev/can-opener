@@ -1361,6 +1361,19 @@ fn judging_an_importer_run() {
         ImporterStatus::Unverified
     );
 
+    // Missing dependencies cannot be fetched with no network, so the check is not possible
+    let offline = judge(
+        &importer_run(1, "Error: Cannot find module 'csv-parse'", None),
+        &manifest(true),
+    );
+
+    assert_eq!(offline.status, ImporterStatus::Unverified);
+    assert!(offline.reason.unwrap().contains("no network"));
+    assert_eq!(
+        judge(&importer_run(1, "boom", None), &manifest(true)).status,
+        ImporterStatus::Failed
+    );
+
     // No `imported:` line
     let silent = judge(
         &importer_run(0, "done", Some((200, r#"{"count":1}"#))),

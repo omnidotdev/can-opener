@@ -1066,3 +1066,63 @@ async fn an_undeletable_old_build_gets_a_clear_error() {
 
     assert!(err.to_string().contains("sufficient permissions"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn text_files_read_plain_files_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = dir.path().join("build");
+    let outside = dir.path().join("outside.txt");
+
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(&outside, "host secret").unwrap();
+    std::fs::write(build.join("plain.txt"), "hello").unwrap();
+    std::fs::write(build.join("big.txt"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    std::os::unix::fs::symlink(&outside, build.join("link.txt")).unwrap();
+    std::fs::hard_link(&outside, build.join("hard.txt")).unwrap();
+
+    let collected = super::text_files(&build);
+    let names: Vec<&str> = collected
+        .texts
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+
+    assert_eq!(names, ["plain.txt"]);
+}
+
+#[test]
+fn spec_sections_must_be_plain_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("spec");
+
+    std::fs::create_dir_all(&spec).unwrap();
+    std::fs::write(spec.join(SECTIONS[0]), "overview").unwrap();
+    // A missing section and a stray file outside the section names are fine
+    std::fs::write(spec.join("REVIEW.md"), "notes").unwrap();
+
+    super::check_spec_files(&spec).unwrap();
+
+    std::fs::create_dir(spec.join(SECTIONS[1])).unwrap();
+
+    assert!(super::check_spec_files(&spec).is_err());
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(spec.join(SECTIONS[1])).unwrap();
+
+        let secret = dir.path().join("secret.txt");
+
+        std::fs::write(&secret, "host secret").unwrap();
+        std::os::unix::fs::symlink(&secret, spec.join(SECTIONS[1])).unwrap();
+
+        let err = super::check_spec_files(&spec).unwrap_err().to_string();
+
+        assert!(err.contains(SECTIONS[1]), "{err}");
+
+        std::fs::remove_file(spec.join(SECTIONS[1])).unwrap();
+        std::fs::hard_link(&secret, spec.join(SECTIONS[2])).unwrap();
+
+        assert!(super::check_spec_files(&spec).is_err());
+    }
+}

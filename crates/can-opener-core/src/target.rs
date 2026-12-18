@@ -307,6 +307,128 @@ fn registrable_label(domain: &str) -> String {
         .map_or_else(|| domain.to_owned(), str::to_owned)
 }
 
+/// Whether `host` is literally `localhost`, `127.0.0.1`, or `::1`, the only names a local dev
+/// target may use to reach this machine
+#[must_use]
+pub fn is_literal_local(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Whether `ip` is loopback, private, link-local, carrier-grade NAT, unspecified, multicast, or
+/// otherwise not a public address
+#[must_use]
+pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                // Carrier-grade NAT, 100.64.0.0/10
+                || (a == 100 && (64..=127).contains(&b))
+                // Benchmarking, 198.18.0.0/15, and the IETF protocol block, 192.0.0.0/24
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 192 && b == 0 && c == 0)
+                || a == 0
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_internal_ip(IpAddr::V4(v4));
+            }
+
+            let first = v6.segments()[0];
+
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7 and link-local fe80::/10
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Turns a host name into addresses; tests supply a fake
+#[async_trait::async_trait]
+pub trait HostResolver: std::fmt::Debug + Send + Sync {
+    /// Every address `host` resolves to
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name does not resolve
+    async fn resolve(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>>;
+}
+
+/// The system resolver
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemResolver;
+
+#[async_trait::async_trait]
+impl HostResolver for SystemResolver {
+    async fn resolve(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+        use std::net::ToSocketAddrs as _;
+
+        let host = host.to_owned();
+
+        tokio::task::spawn_blocking(move || {
+            (host.as_str(), 443)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+        })
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?
+    }
+}
+
+/// Refuse a host that is not public
+///
+/// A literal IP or a name that resolves to a private, loopback, link-local, or carrier-grade NAT
+/// address is refused. `localhost`, `127.0.0.1`, and `::1` written literally are allowed, so a
+/// local dev target still works
+///
+/// # Errors
+///
+/// Returns a message for the user when the host is internal or does not resolve
+pub async fn ensure_public_host(resolver: &dyn HostResolver, host: &str) -> Result<(), String> {
+    if is_literal_local(host) {
+        return Ok(());
+    }
+
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        vec![ip]
+    } else {
+        resolver
+            .resolve(bare)
+            .await
+            .map_err(|_| format!("{host} could not be resolved"))?
+    };
+
+    if addrs.is_empty() {
+        return Err(format!("{host} could not be resolved"));
+    }
+
+    addrs
+        .into_iter()
+        .find(|ip| is_internal_ip(*ip))
+        .map_or(Ok(()), |ip| {
+            Err(format!(
+                "{host} resolves to a private or internal address ({ip}), which is never visited; \
+                 use a public address, or `localhost` for an app on this machine"
+            ))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Target, registrable_domain};
@@ -638,5 +760,89 @@ mod tests {
     #[test]
     fn display_name_of_private_suffix_tenant_is_the_tenant() {
         assert_eq!(web("https://acme.github.io/docs").display_name(), "acme");
+    }
+
+    #[derive(Debug)]
+    struct Fake(Vec<std::net::IpAddr>);
+
+    #[async_trait::async_trait]
+    impl super::HostResolver for Fake {
+        async fn resolve(&self, _host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn ips(list: &[&str]) -> Fake {
+        Fake(list.iter().map(|ip| ip.parse().unwrap()).collect())
+    }
+
+    #[tokio::test]
+    async fn internal_addresses_are_refused() {
+        use super::ensure_public_host;
+
+        for ip in [
+            "10.0.0.5",
+            "172.16.3.4",
+            "192.168.1.1",
+            "127.0.0.2",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+        ] {
+            let err = ensure_public_host(&ips(&[ip]), "app.example.com")
+                .await
+                .unwrap_err();
+
+            assert!(err.contains("private or internal"), "{ip}: {err}");
+        }
+
+        // One internal answer among public ones is enough to refuse
+        assert!(
+            ensure_public_host(&ips(&["93.184.216.34", "10.0.0.1"]), "app.example.com")
+                .await
+                .is_err()
+        );
+        assert!(
+            ensure_public_host(&ips(&["93.184.216.34", "2606:2800::1"]), "app.example.com")
+                .await
+                .is_ok()
+        );
+        assert!(
+            ensure_public_host(&ips(&["100.128.0.1"]), "app.example.com")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_hosts_skip_the_resolver_and_ip_literals_are_judged() {
+        use super::ensure_public_host;
+
+        let internal = ips(&["10.0.0.1"]);
+
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]"] {
+            assert!(ensure_public_host(&internal, host).await.is_ok(), "{host}");
+        }
+
+        for host in [
+            "10.1.2.3",
+            "192.168.0.9",
+            "169.254.169.254",
+            "[fd00::2]",
+            "localtest.me",
+        ] {
+            assert!(ensure_public_host(&internal, host).await.is_err(), "{host}");
+        }
+
+        assert!(
+            ensure_public_host(&ips(&[]), "app.example.com")
+                .await
+                .is_err()
+        );
     }
 }

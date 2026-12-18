@@ -2,7 +2,8 @@
 //!
 //! The sample is the user's own data from the original, so it stays out of reach of every model:
 //! it is copied into a fresh folder, mounted read-only at `/sample` in a sandbox of its own that
-//! no agent uses, and nothing the importer prints is ever sent to the Build agent. The report
+//! no agent uses and that has no network at all (model-written code runs next to the sample, and
+//! its dependencies must already be installed by the build step), and nothing the importer prints is ever sent to the Build agent. The report
 //! holds only the outcome, exit code, and counts
 
 use std::path::Path;
@@ -260,6 +261,17 @@ pub(super) fn judge(ran: &ImporterRun, manifest: &AppManifest) -> ImporterReport
 
     match ran.importer_exit {
         Some(0) => {}
+        // The importer runs with no network, so a package the build step did not install cannot
+        // be fetched, and the check is not possible rather than failed
+        Some(code) if code != 124 && needs_network(&ran.importer_out) => {
+            report.reason = Some(
+                "the importer needs something that was not installed by the build step, and the \
+                 import check has no network, so it could not be run"
+                    .to_owned(),
+            );
+
+            return report;
+        }
         Some(124) => {
             report.status = ImporterStatus::Failed;
             report.reason = Some("the importer timed out".to_owned());
@@ -309,6 +321,28 @@ pub(super) fn judge(ran: &ImporterRun, manifest: &AppManifest) -> ImporterReport
     }
 
     report
+}
+
+/// Whether importer output says a dependency or host could not be reached
+fn needs_network(out: &str) -> bool {
+    let out = out.to_ascii_lowercase();
+
+    [
+        "modulenotfounderror",
+        "no module named",
+        "cannot find module",
+        "cannot find package",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "getaddrinfo",
+        "enotfound",
+        "no matching package",
+        "failed to fetch",
+        "failed to download",
+    ]
+    .iter()
+    .any(|marker| out.contains(marker))
 }
 
 static IMPORTED: LazyLock<Regex> = LazyLock::new(|| {

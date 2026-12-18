@@ -41,6 +41,16 @@ use crate::{Error, Result};
 const MISSING_BROWSER: &str =
     "Chromium or Google Chrome is required for web targets; install it or set CHROME to its path";
 
+/// `NetRecord::mime` of a request the browser refused because its method could write
+pub const BLOCKED_WRITE: &str = "blocked: write";
+
+/// Whether a request method only reads, the only kind either stage lets the browser send
+fn is_read_method(method: &str) -> bool {
+    ["GET", "HEAD", "OPTIONS"]
+        .iter()
+        .any(|read| method.eq_ignore_ascii_case(read))
+}
+
 /// Viewport of every screenshot
 const VIEWPORT: (u32, u32) = (1280, 800);
 
@@ -415,6 +425,44 @@ struct Pending {
     graphql: bool,
 }
 
+/// Whether a paused request may go out: only reads, and a document must also pass the guard (its
+/// rules and its host) and robots.txt. A refused write is recorded in `net` as a method and path
+/// shape, never a body, so Study learns the control writes
+async fn judge_request(
+    event: &EventRequestPaused,
+    guard: &NavGuard,
+    robots: &RobotsCache,
+    net: &StdMutex<NetState>,
+) -> bool {
+    if !is_read_method(&event.request.method) {
+        if let Ok(mut state) = net.lock() {
+            state.finished.push(NetRecord {
+                method: event.request.method.to_ascii_uppercase(),
+                url: event.request.url.clone(),
+                status: 0,
+                mime: BLOCKED_WRITE.to_owned(),
+                body: None,
+                graphql: request_is_graphql(&event.request),
+            });
+        }
+
+        return false;
+    }
+
+    if event.resource_type != ResourceType::Document {
+        return true;
+    }
+
+    match Url::parse(&event.request.url) {
+        Ok(url) if guard.check(&url).is_ok() && guard.check_host(&url).await.is_ok() => {
+            tokio::time::timeout(ROBOTS_TIMEOUT, robots.allows(&url))
+                .await
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 /// Headless Chromium confined by a [`NavGuard`]
 pub struct ChromiumSession {
     page: Page,
@@ -524,19 +572,14 @@ impl ChromiumSession {
         }
     }
 
-    /// Narrow the interception the handler enabled for every request (its pattern is fixed) down
-    /// to documents, the only requests that are judged
-    async fn judge_documents_only(
+    /// Pause every request, whatever its type, so each is judged before it is sent: documents
+    /// by the guard and robots.txt, everything by its method
+    async fn judge_all_requests(
         page: &Page,
     ) -> std::result::Result<(), chromiumoxide::error::CdpError> {
         page.execute(
             FetchEnable::builder()
-                .pattern(
-                    RequestPattern::builder()
-                        .url_pattern("*")
-                        .resource_type(ResourceType::Document)
-                        .build(),
-                )
+                .pattern(RequestPattern::builder().url_pattern("*").build())
                 .build(),
         )
         .await
@@ -558,7 +601,7 @@ impl ChromiumSession {
         page.execute(NetworkEnable::default()).await.map_err(cdp)?;
         page.evaluate_on_new_document(INIT_JS).await.map_err(cdp)?;
 
-        Self::judge_documents_only(&page).await.map_err(cdp)?;
+        Self::judge_all_requests(&page).await.map_err(cdp)?;
 
         let mut paused = page
             .event_listener::<EventRequestPaused>()
@@ -590,8 +633,10 @@ impl ChromiumSession {
             .map_err(cdp)?;
 
         // Every paused request is answered exactly once, each in its own task so one slow robots
-        // check never holds up the rest. Only documents are judged, and every document request
-        // (each redirect hop and each frame) passes the guard and robots.txt
+        // check never holds up the rest. Every document request (each redirect hop and each
+        // frame) passes the guard and robots.txt, and any request that could write is refused
+        let net = Arc::new(StdMutex::new(NetState::default()));
+        let gate_net = Arc::clone(&net);
         let gate = page.clone();
         let gate_guard = Arc::clone(&guard);
         let gate_errors = Arc::new(AtomicUsize::new(0));
@@ -603,20 +648,10 @@ impl ChromiumSession {
                 let guard = Arc::clone(&gate_guard);
                 let robots = robots.clone();
                 let errors = Arc::clone(&errors);
+                let net = Arc::clone(&gate_net);
 
                 tokio::spawn(async move {
-                    let allowed = if event.resource_type == ResourceType::Document {
-                        match Url::parse(&event.request.url) {
-                            Ok(url) if guard.check(&url).is_ok() => {
-                                tokio::time::timeout(ROBOTS_TIMEOUT, robots.allows(&url))
-                                    .await
-                                    .unwrap_or(false)
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        true
-                    };
+                    let allowed = judge_request(&event, &guard, &robots, &net).await;
 
                     let answered = if allowed {
                         gate.execute(ContinueRequestParams::new(event.request_id.clone()))
@@ -650,7 +685,7 @@ impl ChromiumSession {
 
         Self::watch_windows(&page, dialogs, created, tasks);
 
-        let net = Self::record_network(
+        Self::record_network(
             &page,
             guard,
             assets_dir,
@@ -660,6 +695,7 @@ impl ChromiumSession {
                 finished,
                 failed,
             },
+            &net,
             tasks,
         );
 
@@ -672,16 +708,16 @@ impl ChromiumSession {
         guard: Arc<NavGuard>,
         assets_dir: PathBuf,
         events: NetEvents,
+        net: &Arc<StdMutex<NetState>>,
         tasks: &mut Vec<JoinHandle<()>>,
-    ) -> Arc<StdMutex<NetState>> {
+    ) {
         let NetEvents {
             mut sent,
             mut received,
             mut finished,
             mut failed,
         } = events;
-        let net = Arc::new(StdMutex::new(NetState::default()));
-        let state = Arc::clone(&net);
+        let state = Arc::clone(net);
         let reader = page.clone();
         let permits = Arc::new(Semaphore::new(MAX_BODY_READS));
 
@@ -745,8 +781,6 @@ impl ChromiumSession {
                 }
             }
         }));
-
-        net
     }
 
     /// Answer JavaScript dialogs and close any page other than the main one
@@ -792,6 +826,17 @@ impl ChromiumSession {
     #[cfg(test)]
     pub(crate) fn gate_errors(&self) -> usize {
         self.gate_errors.load(Ordering::Relaxed)
+    }
+
+    /// The browser process id
+    #[cfg(test)]
+    pub(crate) async fn browser_pid(&self) -> Option<u32> {
+        self.browser
+            .lock()
+            .await
+            .as_mut()
+            .and_then(|browser| browser.get_mut_child())
+            .and_then(|child| child.as_mut_inner().id())
     }
 
     /// How many pages the browser has open
@@ -1939,6 +1984,118 @@ mod tests {
             assert_eq!(hits(&server, "/api/session").await, 0);
 
             session.close().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs Chromium; set CAN_OPENER_BROWSER_TESTS=1 and run with --ignored"]
+        async fn browser_refuses_every_write_method() {
+            if !enabled() {
+                return;
+            }
+
+            let server = MockServer::start().await;
+
+            Mock::given(path("/"))
+                .respond_with(html(
+                    r#"<html><body><h1>Writes</h1>
+                    <button id="save">Save</button>
+                    <button id="beacon">Beacon</button>
+                    <form action="/submit" method="post"><input type="text" name="note" aria-label="Note"><button type="submit">Post it</button></form>
+                    <script>
+                    document.getElementById('save').onclick = () => fetch('/api/save', {method: 'POST', body: 'x'});
+                    document.getElementById('beacon').onclick = () => navigator.sendBeacon('/api/beacon', 'x');
+                    fetch('/api/put', {method: 'PUT', body: 'x'}).catch(() => {});
+                    fetch('/api/read').catch(() => {});
+                    </script></body></html>"#,
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(path("/api/read"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+                .mount(&server)
+                .await;
+
+            let start = Url::parse(&server.uri()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (session, tools) = open(&start, dir.path(), &dir.path().join("assets")).await;
+
+            text(call(&tools, "navigate", json!({ "url": "/" })).await);
+
+            let home = text(call(&tools, "read_page", json!({})).await);
+
+            for needle in ["button \"Save\"", "button \"Beacon\"", "button \"Post it\""] {
+                let target = ref_of(&home, needle);
+
+                // The tool may refuse or the browser may; either way nothing is written
+                let _ = call(&tools, "click", json!({ "ref": target })).await;
+            }
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let received = server.received_requests().await.unwrap_or_default();
+            let sent: Vec<(String, String)> = received
+                .iter()
+                .map(|r| (r.method.to_string(), r.url.path().to_owned()))
+                .collect();
+
+            assert!(
+                received
+                    .iter()
+                    .all(|request| matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS")),
+                "{sent:?}"
+            );
+            assert!(hits(&server, "/api/read").await > 0, "{sent:?}");
+
+            let log = text(call(&tools, "network_log", json!({})).await);
+
+            assert!(log.contains("PUT /api/put -> refused"), "{log}");
+            assert_eq!(session.gate_errors(), 0);
+
+            session.close().await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        #[ignore = "needs Chromium; set CAN_OPENER_BROWSER_TESTS=1 and run with --ignored"]
+        async fn browser_dies_with_the_session() {
+            if !enabled() {
+                return;
+            }
+
+            let server = fixture().await;
+            let start = Url::parse(&server.uri()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (session, tools) = open(&start, dir.path(), &dir.path().join("assets")).await;
+
+            text(call(&tools, "navigate", json!({ "url": "/" })).await);
+
+            let pid = session.browser_pid().await.expect("browser pid");
+
+            drop(tools);
+            drop(session);
+
+            let mut gone = false;
+
+            for _ in 0..40 {
+                // A reaped process has no entry, and one waiting to be reaped is a zombie
+                let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit(") ")
+                            .next()
+                            .and_then(|rest| rest.chars().next())
+                    });
+
+                if matches!(state, None | Some('Z')) {
+                    gone = true;
+
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
+            assert!(gone, "chromium {pid} outlived its session");
         }
     }
 }

@@ -242,6 +242,9 @@ async fn open_original(run: &Run, assets: &Path) -> Result<Option<OriginalSide>>
     let start = url::Url::parse(url).map_err(|_| stage_error("the web target URL is invalid"))?;
     let guard = NavGuard::new(&start)
         .ok_or_else(|| stage_error("the web target URL has no host or carries credentials"))?;
+
+    guard.check_host(&start).await.map_err(stage_error)?;
+
     let robots = RobotsCache::new(http_client(&guard)?);
     let client = http::ReqwestHttp::new()?;
     let browser: Option<Arc<dyn BrowserSession>> = match ChromiumSession::launch(

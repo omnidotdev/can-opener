@@ -17,12 +17,12 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use url::Url;
 
-use super::browser::{BrowserSession, ElementInfo, NetRecord};
+use super::browser::{BLOCKED_WRITE, BrowserSession, ElementInfo, NetRecord};
 use super::repo_tools::{schema, spec_writer};
 use super::web_robots::RobotsCache;
 use crate::agent::{Tool, ToolOutput};
 use crate::model::ToolSpec;
-use crate::target::registrable_domain;
+use crate::target::{HostResolver, SystemResolver, ensure_public_host, registrable_domain};
 
 /// Most bytes of visible text one `read_page` returns
 const MAX_TEXT_BYTES: usize = 50 * 1024;
@@ -94,6 +94,9 @@ const LOGIN_NOTE: &str = "logged-in study is not supported in this version; note
 #[derive(Debug, Clone)]
 pub struct NavGuard {
     domain: String,
+    resolver: Arc<dyn HostResolver>,
+    /// Hosts already resolved, so each one is looked up once
+    hosts: Arc<StdMutex<std::collections::HashMap<String, Result<(), String>>>>,
 }
 
 impl NavGuard {
@@ -108,7 +111,49 @@ impl NavGuard {
 
         start.host_str().map(|host| Self {
             domain: registrable_domain(host),
+            resolver: Arc::new(SystemResolver),
+            hosts: Arc::default(),
         })
+    }
+
+    /// The same guard with another resolver, for tests
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
+    /// Refuse a host that is, or resolves to, a private, loopback, link-local, or carrier-grade
+    /// NAT address; each host is resolved once. `localhost`, `127.0.0.1`, and `::1` written
+    /// literally pass. Every navigation (each redirect hop and frame) goes through this in the
+    /// browser, and the target is checked with it before a run starts
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the agent when the host is not public
+    pub async fn check_host(&self, url: &Url) -> Result<(), String> {
+        let Some(host) = url.host_str() else {
+            return Err("this address has no host".to_owned());
+        };
+        let key = host.to_ascii_lowercase();
+        let known = self
+            .hosts
+            .lock()
+            .ok()
+            .and_then(|hosts| hosts.get(&key).cloned());
+
+        if let Some(known) = known {
+            return known;
+        }
+
+        let verdict = ensure_public_host(self.resolver.as_ref(), host).await;
+
+        if let Ok(mut hosts) = self.hosts.lock() {
+            hosts.insert(key, verdict.clone());
+        }
+
+        verdict
     }
 
     /// Whether `url` is on the target's registrable domain (subdomains included)
@@ -479,7 +524,9 @@ fn describe_request(record: &NetRecord, url: &Url) -> String {
         format!("?{}", keys.join("&"))
     };
     let path: Vec<String> = url.path().split('/').map(redact_part).collect();
-    let status = if record.status == 0 {
+    let status = if record.mime == BLOCKED_WRITE {
+        "refused, this control writes".to_owned()
+    } else if record.status == 0 {
         "failed".to_owned()
     } else {
         record.status.to_string()
@@ -1016,7 +1063,9 @@ impl Tool for NetworkLog {
             name: "network_log".to_owned(),
             description: "List the XHR and fetch requests to the site made since the last call: \
                           method, path, query parameter names (never values), status, and for JSON \
-                          responses the shape (keys and value types only; values are never shown)"
+                          responses the shape (keys and value types only; values are never shown). A request that \
+                          would write (any method but GET, HEAD, or OPTIONS) is refused by the \
+                          browser and listed as refused"
                 .to_owned(),
             schema: schema(&json!({}), &[]),
         }
@@ -1044,6 +1093,12 @@ impl Tool for NetworkLog {
 
             rows += 1;
             out.push_str(&describe_request(record, &url));
+
+            if record.mime == BLOCKED_WRITE {
+                out.push('\n');
+
+                continue;
+            }
 
             // GraphQL operations carry names and variables, so only the fact of the call is kept
             if is_graphql(&url, record.graphql) {
@@ -1088,6 +1143,57 @@ impl Tool for NetworkLog {
 
 #[cfg(test)]
 mod tests {
+
+    #[derive(Debug, Default)]
+    struct CountingResolver {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::target::HostResolver for CountingResolver {
+        async fn resolve(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            Ok(vec![if host.starts_with("internal") {
+                "10.1.2.3".parse().unwrap()
+            } else {
+                "93.184.216.34".parse().unwrap()
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_refuses_in_domain_hosts_that_resolve_internally_and_resolves_once() {
+        let resolver = Arc::new(CountingResolver::default());
+        let guard = NavGuard::new(&Url::parse("https://example.com/").unwrap())
+            .unwrap()
+            .with_resolver(resolver.clone());
+        let public = Url::parse("https://www.example.com/a").unwrap();
+        let internal = Url::parse("https://internal.example.com/a").unwrap();
+
+        assert!(guard.check(&internal).is_ok());
+        assert!(guard.check_host(&public).await.is_ok());
+        assert!(guard.check_host(&public).await.is_ok());
+
+        let err = guard.check_host(&internal).await.unwrap_err();
+
+        assert!(err.contains("private or internal"), "{err}");
+        assert!(guard.check_host(&internal).await.is_err());
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // A local dev target never reaches the resolver
+        let local = NavGuard::new(&Url::parse("http://127.0.0.1:3000/").unwrap())
+            .unwrap()
+            .with_resolver(resolver.clone());
+
+        assert!(
+            local
+                .check_host(&Url::parse("http://127.0.0.1:3000/x").unwrap())
+                .await
+                .is_ok()
+        );
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
     use std::sync::Arc;
     use std::time::Duration;
 

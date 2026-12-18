@@ -79,7 +79,18 @@ pub struct SandboxOptions {
     /// How long to wait for the proxy to accept connections
     pub ready_timeout: Duration,
     /// Folder mounted read-only at `/sample` in the builder, for the importer check of Verify
+    ///
+    /// A builder that holds a sample never has a network: no proxy, no DNS, `--network none`.
+    /// The sample is the user's own data, and model-written code runs next to it
     pub sample_dir: Option<PathBuf>,
+}
+
+impl SandboxOptions {
+    /// Whether the builder runs with no network at all
+    #[must_use]
+    pub const fn offline(&self) -> bool {
+        self.sample_dir.is_some()
+    }
 }
 
 impl Default for SandboxOptions {
@@ -246,6 +257,14 @@ impl Sandbox {
 
         // A crashed earlier attempt may have left containers behind
         Self::cleanup_stale(id).await?;
+
+        if options.offline() {
+            // No network and no proxy exist for this run, so there is nothing to reach out with
+            docker_ok(&self.builder_args, PULL_TIMEOUT).await?;
+            self.pause().await?;
+
+            return Ok(());
+        }
 
         ensure_proxy_image().await?;
         docker_ok(&network_create_args(id), CONTROL_TIMEOUT).await?;
@@ -803,6 +822,7 @@ fn builder_run_args(
 ) -> Result<Vec<String>> {
     reject_option_like(&stack.image)?;
 
+    let offline = options.offline();
     let proxy = format!("http://{}:{PROXY_PORT}", proxy_name(id));
     let mut args = strings(&[
         "run",
@@ -811,21 +831,31 @@ fn builder_run_args(
         "--name",
         &build_name(id),
         "--network",
-        &network_name(id),
-        // Names resolve through the network's own resolver; nothing outside is a nameserver
-        "--dns",
-        "127.0.0.1",
     ]);
 
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-        args.push("-e".to_owned());
-        args.push(format!("{key}={proxy}"));
+    if offline {
+        args.push("none".to_owned());
+    } else {
+        args.extend([
+            network_name(id),
+            // Names resolve through the network's own resolver; nothing outside is a nameserver
+            "--dns".to_owned(),
+            "127.0.0.1".to_owned(),
+        ]);
+
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            args.push("-e".to_owned());
+            args.push(format!("{key}={proxy}"));
+        }
+
+        for key in ["NO_PROXY", "no_proxy"] {
+            args.push("-e".to_owned());
+            args.push(format!("{key}=localhost,127.0.0.1"));
+        }
     }
 
     // The root file system is read-only, so every tool home points at the /tmp tmpfs
     for setting in [
-        "NO_PROXY=localhost,127.0.0.1",
-        "no_proxy=localhost,127.0.0.1",
         "HOME=/tmp",
         "XDG_CACHE_HOME=/tmp/cache",
         "CARGO_HOME=/tmp/cargo",
@@ -1372,6 +1402,24 @@ mod tests {
 
         assert!(!podman.contains(&"--user".to_owned()));
         assert!(podman.join(" ").contains("--memory 2g --memory-swap 2g"));
+    }
+
+    #[test]
+    fn a_builder_with_a_sample_has_no_network_and_no_proxy() {
+        let args = builder(
+            Some("1000:1000"),
+            &SandboxOptions {
+                sample_dir: Some(PathBuf::from("/home/me/sample")),
+                ..SandboxOptions::default()
+            },
+        );
+        let joined = args.join(" ");
+
+        assert!(joined.contains("--network none"), "{joined}");
+        assert!(!joined.contains("canopener-r1 "), "{joined}");
+        assert!(!joined.to_ascii_lowercase().contains("proxy"), "{joined}");
+        assert!(!args.contains(&"--dns".to_owned()), "{joined}");
+        assert!(joined.contains("dst=/sample,readonly"), "{joined}");
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //! Every request and navigation passes the same guards as Study: the original's registrable
 //! domain only, no login, sign-up, payment, or account paths, robots.txt honored, and at most one
 //! request or navigation per second, and at most a fixed number of them per run. The original is
-//! a live third-party site and is never written to: only GET requests are sent, a scenario with
+//! a live third-party site and is never written to: only GET, HEAD, and OPTIONS requests are sent
+//! (the browser itself refuses any other method for every resource type, so a page script cannot
+//! write either), a scenario with
 //! any other method, a `fill` step, or a rebuild-only mark is skipped, and a click on anything
 //! that could submit a form or run a script link is refused. Redirects are reported, not
 //! followed. Nothing seen here ever reaches the Build agent

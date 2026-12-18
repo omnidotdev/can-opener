@@ -732,6 +732,8 @@ const fn add_usage(total: &mut Usage, more: &Usage) {
 /// the new name, the toggles, and every spec section. A forbidden name or planted marker in any
 /// of it fails the stage before the sandbox starts, with no fix round
 fn check_agent_inputs(run: &Run, stack: &ResolvedStack, spec_dir: &Path) -> Result<()> {
+    check_spec_files(spec_dir)?;
+
     let options = &run.state.options;
     let names = leak::forbidden_names(run)?;
     let mut texts: Vec<(String, String)> = vec![
@@ -770,6 +772,28 @@ fn check_agent_inputs(run: &Run, stack: &ResolvedStack, spec_dir: &Path) -> Resu
         leak::count_kinds(&findings),
         places.into_iter().collect::<Vec<_>>().join(", ")
     )))
+}
+
+/// Every section file in `spec_dir` that exists must be a plain file, never a symlink, a hard link
+/// to something else, or a folder, because the folder is read and copied into the sandbox's
+/// `/spec` mount
+fn check_spec_files(spec_dir: &Path) -> Result<()> {
+    for name in SECTIONS {
+        let meta = match std::fs::symlink_metadata(spec_dir.join(name)) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+
+        if !meta.file_type().is_file() || hard_linked(&meta) {
+            return Err(stage_error(format!(
+                "the spec section {name} is not a plain file (a symlink, a link to another file, \
+                 or a folder), so Build will not start"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Check what the post-step wrote for the original's names and planted markers
@@ -930,9 +954,30 @@ fn text_files(build: &Path) -> Collected {
                 continue;
             }
 
-            let Ok(bytes) = std::fs::read(&path) else {
+            // Open without following a link, then judge the opened handle itself, so a swap
+            // between the listing and the read cannot point the read at another file
+            let Ok(file) = tools::open_nofollow(&path) else {
                 continue;
             };
+            let Ok(opened) = file.metadata() else {
+                continue;
+            };
+
+            if !opened.is_file() || hard_linked(&opened) || opened.len() > MAX_TEXT_BYTES {
+                continue;
+            }
+
+            let mut bytes = Vec::new();
+
+            if std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_TEXT_BYTES + 1),
+                &mut bytes,
+            )
+            .is_err()
+                || bytes.len() as u64 > MAX_TEXT_BYTES
+            {
+                continue;
+            }
 
             if bytes.iter().take(8192).any(|byte| *byte == 0) {
                 continue;
