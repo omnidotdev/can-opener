@@ -34,6 +34,7 @@ toml = "1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt", "macros", "time", "process", "sync", "io-util"] }
 url = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

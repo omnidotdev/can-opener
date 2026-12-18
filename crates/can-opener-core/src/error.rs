@@ -63,6 +63,17 @@ pub enum Error {
         /// The leak check report with the details
         report: std::path::PathBuf,
     },
+    /// The audit found copied material or a forbidden name in the rebuild
+    ///
+    /// The message carries only the failed checks; the details are in the report. The CLI maps
+    /// this error to exit code 3
+    #[error("the audit failed ({}); report in {}", failures.join("; "), report.display())]
+    AuditFailed {
+        /// The provenance report with the failures listed
+        report: std::path::PathBuf,
+        /// One line per failed check, with counts and no excerpts
+        failures: Vec<String>,
+    },
     /// Filesystem or process I/O failed
     #[error(transparent)]
     Io(#[from] std::io::Error),

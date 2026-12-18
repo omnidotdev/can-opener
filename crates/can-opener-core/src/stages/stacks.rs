@@ -1155,8 +1155,10 @@ mod tests {
             },
             completed: Vec::new(),
             terms_version: "1".to_owned(),
+            terms_accepted_at: String::new(),
             attestations: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
+            sign_off: None,
         }
     }
 

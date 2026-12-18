@@ -49,16 +49,16 @@ const MAX_RUNS_PER_FILE: usize = 3;
 const MAX_POSITIONS: usize = 16;
 
 /// Largest source file read, in bytes
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Most source text read in total, in bytes
 pub const MAX_CORPUS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bytes sniffed for a NUL to detect binary files
-const SNIFF_BYTES: usize = 8 * 1024;
+pub(crate) const SNIFF_BYTES: usize = 8 * 1024;
 
 /// A line longer than this marks a file as minified
-const MAX_LINE_BYTES: usize = 5000;
+pub(crate) const MAX_LINE_BYTES: usize = 5000;
 
 /// Product of token counts up to which [`longest_common_run`] compares every pair exactly
 const EXACT_LIMIT: usize = 4_000_000;
@@ -1216,6 +1216,74 @@ pub fn check_texts(
     checks.findings
 }
 
+/// A run of text a file shares with the study material
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SharedText {
+    /// The compared file
+    pub file: String,
+    /// Tokens in the shared run
+    pub tokens: usize,
+    /// The first words of the run (at most six), not yet redacted
+    pub excerpt: String,
+}
+
+/// Runs of [`MIN_RUN`] or more tokens that `files` share with `source_texts`
+///
+/// `files` are `(path, text)` pairs. At most three runs per file, longest first, in file order.
+/// Excerpts show at most six tokens and are not redacted: the caller owns that
+#[must_use]
+pub fn shared_text(files: &[(String, String)], source_texts: &[String]) -> Vec<SharedText> {
+    let docs: Vec<Doc> = files.iter().map(|(_, text)| Doc::new(text)).collect();
+    let mut runs = find_runs(&docs, source_texts.iter().map(String::as_str));
+    let mut found = Vec::new();
+
+    runs.sort_by(|a, b| b.len.cmp(&a.len).then(a.start.cmp(&b.start)));
+
+    for (index, (file, text)) in files.iter().enumerate() {
+        let doc = &docs[index];
+        let mut taken: Vec<(usize, usize)> = Vec::new();
+
+        for run in runs.iter().filter(|run| run.doc == index) {
+            let end = run.start + run.len;
+
+            if taken.len() >= MAX_RUNS_PER_FILE
+                || taken.iter().any(|&(s, e)| run.start < e && s < end)
+            {
+                continue;
+            }
+
+            taken.push((run.start, end));
+
+            let shown_end = doc.tokens[run.start + run.len.min(SHOWN_TOKENS) - 1].end;
+
+            found.push(SharedText {
+                file: file.clone(),
+                tokens: run.len,
+                excerpt: flatten(&text[doc.tokens[run.start].start..shown_end]),
+            });
+        }
+    }
+
+    found
+}
+
+/// `text` with every forbidden name and canary replaced by a placeholder (`[name]`, `[marker]`)
+#[must_use]
+pub fn redact_names(text: &str, names: &ForbiddenNames, canaries: &[String]) -> String {
+    let hard: Vec<String> = names
+        .hard
+        .iter()
+        .map(|name| name_tokens(name).concat())
+        .filter(|joined| !joined.is_empty())
+        .collect();
+    let patterns: Vec<Regex> = canaries
+        .iter()
+        .filter_map(|canary| substring_pattern(canary))
+        .collect();
+
+    redact(text, &hard, &patterns)
+}
+
 /// One line per finding: `file (kind): excerpt`
 #[must_use]
 pub fn summarize(findings: &[LeakFinding]) -> String {
@@ -1429,7 +1497,7 @@ fn manifest_names(source: &Path) -> Vec<String> {
     names
 }
 
-fn read_small(path: &Path) -> Option<String> {
+pub(crate) fn read_small(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
 
     if meta.len() > MAX_FILE_BYTES {
@@ -1440,7 +1508,7 @@ fn read_small(path: &Path) -> Option<String> {
 }
 
 /// Whether a file is left out of the corpus by name
-fn excluded_file(name: &str) -> bool {
+pub(crate) fn excluded_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
 
     prefix_excluded(&lower)
@@ -1472,7 +1540,7 @@ fn prefix_excluded(lower: &str) -> bool {
 }
 
 /// Whether a file's type is one that gets minified, so a very long line means a bundle
-fn minifiable(name: &str) -> bool {
+pub(crate) fn minifiable(name: &str) -> bool {
     name.to_ascii_lowercase()
         .rsplit_once('.')
         .is_some_and(|(_, ext)| MINIFIABLE_EXTENSIONS.contains(&ext))
@@ -1505,7 +1573,7 @@ fn dir_bytes(dir: &Path) -> u64 {
 }
 
 /// Whether the folder at `depth` below the corpus root is left out of the corpus
-fn excluded_dir(name: &std::ffi::OsStr, depth: usize) -> bool {
+pub(crate) fn excluded_dir(name: &std::ffi::OsStr, depth: usize) -> bool {
     EXCLUDED_ANYWHERE
         .iter()
         .any(|dir| name.eq_ignore_ascii_case(dir))
@@ -1914,8 +1982,10 @@ mod tests {
                 },
                 completed: Vec::new(),
                 terms_version: TERMS_VERSION.to_owned(),
+                terms_accepted_at: String::new(),
                 attestations: Vec::new(),
                 created_at: "2026-12-17T15:30:00Z".to_owned(),
+                sign_off: None,
             },
         }
     }

@@ -1,5 +1,6 @@
 //! Pipeline stages
 
+pub mod audit;
 pub mod build;
 pub mod filter;
 pub mod scenario;

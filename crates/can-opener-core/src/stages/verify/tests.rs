@@ -118,8 +118,10 @@ fn fixture_with(
             options: options(sample, max_tokens),
             completed,
             terms_version: TERMS_VERSION.to_owned(),
+            terms_accepted_at: String::new(),
             attestations: Vec::new(),
             created_at: "2026-12-17T15:30:00Z".to_owned(),
+            sign_off: None,
         },
     };
 

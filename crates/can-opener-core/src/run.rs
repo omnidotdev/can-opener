@@ -71,11 +71,28 @@ pub struct RunState {
     pub completed: Vec<Stage>,
     /// Terms version accepted for this run
     pub terms_version: String,
+    /// When the terms were accepted (RFC 3339 UTC); empty in runs saved before it was recorded
+    #[serde(default)]
+    pub terms_accepted_at: String,
     /// Attestations confirmed for this run
     #[serde(default)]
     pub attestations: Vec<crate::terms::Attestation>,
     /// When the run was created (RFC 3339 UTC)
     pub created_at: String,
+    /// The person who signed off the audit report, once they have
+    #[serde(default)]
+    pub sign_off: Option<SignOff>,
+}
+
+/// A person's sign-off on the audit report
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignOff {
+    /// Name the person typed
+    pub name: String,
+    /// When they signed (RFC 3339 UTC)
+    pub signed_at: String,
+    /// The report hash they signed
+    pub report_sha256: String,
 }
 
 impl RunState {
@@ -96,8 +113,10 @@ impl RunState {
             options,
             completed: Vec::new(),
             terms_version: acceptance.version.clone(),
+            terms_accepted_at: acceptance.accepted_at.clone(),
             attestations,
             created_at: crate::util::format_rfc3339(now),
+            sign_off: None,
         }
     }
 }
@@ -323,6 +342,7 @@ impl Run {
         }
 
         let before = self.state.completed.clone();
+        let signed = self.state.sign_off.take();
 
         self.state.completed.retain(|done| *done < stage);
 
@@ -330,9 +350,50 @@ impl Run {
 
         if saved.is_err() {
             self.state.completed = before;
+            self.state.sign_off = signed;
         }
 
         saved
+    }
+
+    /// Record the sign-off on the audit report and persist
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be written
+    pub fn record_sign_off(&mut self, sign_off: SignOff) -> crate::Result<()> {
+        let before = self.state.sign_off.replace(sign_off);
+        let saved = self.save();
+
+        if saved.is_err() {
+            self.state.sign_off = before;
+        }
+
+        saved
+    }
+
+    /// Forget the sign-off (a new audit report needs a new one) and persist; a no-op when unsigned
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state cannot be written
+    pub fn clear_sign_off(&mut self) -> crate::Result<()> {
+        let Some(before) = self.state.sign_off.take() else {
+            return Ok(());
+        };
+        let saved = self.save();
+
+        if saved.is_err() {
+            self.state.sign_off = Some(before);
+        }
+
+        saved
+    }
+
+    /// Whether every stage is done and a person signed off the audit report
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.next_stage().is_none() && self.state.sign_off.is_some()
     }
 
     /// Folder for the resolved build stack (`resolved.json`), created on demand
@@ -457,8 +518,10 @@ mod tests {
             options: sample_options(),
             completed: Vec::new(),
             terms_version: TERMS_VERSION.to_owned(),
+            terms_accepted_at: String::new(),
             attestations: vec![Attestation::confirm(AttestationKind::Standard)],
             created_at: "2026-12-17T15:30:00Z".to_owned(),
+            sign_off: None,
         }
     }
 
