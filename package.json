@@ -2,7 +2,7 @@
   "name": "@omnidotdev/can-opener",
   "version": "0.1.0",
   "private": true,
-  "description": "Pop the lid on closed source",
+  "description": "Rebuild the tools you use as software you own",
   "type": "module",
   "packageManager": "bun@1.4.4",
   "repository": {
@@ -29,7 +29,7 @@
     "cli",
     "open-source",
     "foss",
-    "licensing",
-    "compliance"
+    "clean-room",
+    "reimplementation"
   ]
 }

@@ -3,11 +3,11 @@
 
   <h1 align="center">can-opener</h1>
 
-[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/armory/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
+[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/products/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
 
 </div>
 
-**can-opener** is a command-line tool that converts closed-source projects into FOSS-ready repositories. Pop the lid on closed source.
+**can-opener** is a command-line tool that rebuilds a tool you use (a source repo or a logged-out web app) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
 
 ## Installation
 
@@ -20,6 +20,8 @@
 
 ### Build from source
 
+Building from source requires Rust 1.88+ and a C compiler (for `aws-lc-sys`).
+
 ```bash
 git clone https://github.com/omnidotdev/can-opener
 cd can-opener
@@ -27,17 +29,65 @@ cargo build --release
 # Binary will be at target/release/can-opener
 ```
 
-## Quick Start
+## Usage
+
+Can-Opener rebuilds a tool (a source repo or a logged-out web app) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed.
+
+Before the first run, read and accept the terms (`can-opener terms`, then `can-opener terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`).
 
 ```sh
-can-opener --help
+can-opener terms --accept
+export SYNAPSE_API_KEY=...          # an Omni Synapse key, or: ANTHROPIC_API_KEY
+
+can-opener rebuild https://github.com/acme/widget --name gizmo
+can-opener rebuild https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
 ```
+
+| Command | What it does |
+| --- | --- |
+| `rebuild <TARGET> --name <NAME>` | Run every stage. `--license` (default Apache-2.0), `--stack mirror\|typescript\|rust\|python\|go\|"<description>"`, `--toggle no-telemetry,offline,self-host,none` (default: all three; `none` turns them all off), `--sample-export <FILE>`, `--stop-after <STAGE>`, `--sign-off <NAME>` |
+| `resume [RUN_ID]` | Continue the latest (or given) run from its next stage |
+| `status [RUN_ID]` | Stages done, stack, parity, audit result, sign-off, and token use |
+| `scout <TARGET>` | License and open alternatives only |
+| `spec <TARGET> --name <NAME>` | Write the clean spec only (stops after filter) |
+| `review [RUN_ID]` | Show the items Filter left for review and approve them |
+| `audit [RUN_ID]` | Re-run the audit for a run |
+| `sign-off [RUN_ID] [--name <NAME>]` | Sign the provenance report |
+| `terms [--accept]` | Show the terms, or accept them |
+
+The name is required and must differ from the original's names. Run files go under the current directory; use `--out <DIR>` to put `.can-opener/` elsewhere.
+
+Model flags: `--provider synapse|anthropic|openai-compatible` (default: `synapse` when `SYNAPSE_API_KEY` is set, otherwise `anthropic`), `--base-url <URL>` (defaults to the provider's address, required for `openai-compatible`; no username, password, or query string), `--model <ID>` (default `claude-opus-5-5`), `--no-fallbacks`. Credentials are read from the environment only: `SYNAPSE_API_KEY`, `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`), or `OPENAI_API_KEY`. Cost figures in the output are rough estimates.
+
+### Gates
+
+- Terms: every command except `terms` needs accepted terms. In a terminal the first run shows them and asks; elsewhere run `can-opener terms --accept`.
+- Attestations: before Study you confirm the standard attestation by typing `yes`. A resumed run asks again for any attestation missing from its record, and a run whose Scout report is missing or unreadable stops, because the target's license is then unknown. For a target with no detected license, the Scout alternatives are shown before the attestation. Without a terminal, pass `--attest` (the text is printed first). Open source targets also need `--attest-open-source`, after Scout shows the existing project, forks, and alternatives.
+- Review: when Filter leaves items in `REVIEW.md`, a terminal run shows them and asks for your name. Without a terminal the run stops with exit code 4; run `can-opener review <run>`, then `can-opener resume <run>`. `--yes-review` skips this only for targets whose license was detected as closed, never for open source, unknown-license, or web targets.
+- Sign-off: after the audit passes you type your name (or pass `--sign-off <NAME>`). Without a name the run stops with exit code 4; run `can-opener sign-off <run> --name <NAME>`, then `can-opener resume <run>`.
+- `--yes` accepts the defaults for the license, toggle (all three on), and stack pickers. It never skips the terms, the attestations, the review, or the sign-off.
+
+Press Ctrl-C to stop; the run stays resumable with `can-opener resume <run>`. The sandbox containers and network of the run are removed on a best-effort basis, and a second Ctrl-C exits at once.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Error |
+| 2 | Command line usage error |
+| 3 | Audit failed |
+| 4 | Paused for human input (review or sign-off) |
+| 130 | Stopped with Ctrl-C |
+
+A standalone audit of two arbitrary trees is not part of v1; `audit` re-runs the audit for an existing run.
 
 ## Development
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs) 1.85+
+- [Rust](https://rustup.rs) 1.88+
+- A C compiler (e.g. `gcc` or `clang`), needed to build the TLS backend (`aws-lc-sys`)
 - [Bun](https://bun.sh) 1.0+
 
 ### Commands
@@ -73,15 +123,13 @@ bun run version  # syncs `package.json` version to `Cargo.toml`
 
 ### Release Process
 
-1. Create a changeset: `bun changeset`
-2. Push to `master`
-3. Changesets action creates a "Version Packages" PR
-4. Merge the PR to trigger a release with binaries for:
+1. Add a changeset in the same PR as the change: `bun changeset`
+2. Merge the PR to `master`; the Changesets action opens a "Version Packages" PR
+3. Merge the version PR; the release workflow tags the release and publishes automatically, with binaries for:
    - `x86_64-unknown-linux-gnu`
    - `aarch64-unknown-linux-gnu`
    - `x86_64-apple-darwin`
    - `aarch64-apple-darwin`
-5. **Manually** publish to crates.io: `cargo publish`
 
 ## Ecosystem
 

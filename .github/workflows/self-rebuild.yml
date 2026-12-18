@@ -1,0 +1,137 @@
+name: Self-rebuild 🥫
+
+# Manual demo run with real models: rebuilds Can-Opener's first CLI (the
+# `feat/v1-pipeline` branch) and the notes fixture, then uploads the reports.
+# Two dispatches per target, because a person must review the clean spec:
+#   1. stage=to-review runs scout to filter and uploads the run folder
+#   2. read filter/REVIEW.md in that artifact, then dispatch stage=finish with
+#      from_run=<run id of step 1> and reviewer=<your name>
+# The report is not signed here; sign it locally with `can-opener sign-off`
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: What to rebuild
+        type: choice
+        options: [first-cli, notes-web]
+        default: first-cli
+      stage:
+        description: to-review (scout to filter) or finish (review, build, verify, audit)
+        type: choice
+        options: [to-review, finish]
+        default: to-review
+      from_run:
+        description: For finish, the workflow run id of the to-review dispatch
+        type: string
+        required: false
+      reviewer:
+        description: For finish, your name, approving the items in filter/REVIEW.md
+        type: string
+        required: false
+
+concurrency: self-rebuild-${{ inputs.target }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  rebuild:
+    name: Rebuild ${{ inputs.target }} (${{ inputs.stage }})
+    # Needs Docker and Chromium on the runner
+    runs-on: omni-private
+    timeout-minutes: 240
+    env:
+      # Synapse is used when its key is set, otherwise the Anthropic API
+      SYNAPSE_API_KEY: ${{ secrets.SYNAPSE_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      WORK: ${{ github.workspace }}/work
+    steps:
+      - name: Require a model key
+        run: |
+          if [ -z "$SYNAPSE_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "Set SYNAPSE_API_KEY (or ANTHROPIC_API_KEY) for this repository" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+      - name: Build Can-Opener
+        run: cargo build --release -p can-opener
+      - name: Prepare the target
+        id: target
+        run: |
+          mkdir -p "$WORK"
+          if [ "${{ inputs.target }}" = "first-cli" ]; then
+            git fetch --no-tags origin feat/v1-pipeline
+            git worktree add "$WORK/original" FETCH_HEAD
+            echo "url=$WORK/original" >> "$GITHUB_OUTPUT"
+            echo "name=lidlift" >> "$GITHUB_OUTPUT"
+            echo "license=MIT" >> "$GITHUB_OUTPUT"
+            echo "stack=rust" >> "$GITHUB_OUTPUT"
+          else
+            (cd crates/can-opener-core/tests/fixtures/targets/notes-web && bun server.js > "$WORK/notes-web.log" 2>&1 &)
+            for _ in $(seq 1 30); do curl -fsS http://localhost:3000/ > /dev/null && break; sleep 1; done
+            echo "url=http://localhost:3000/" >> "$GITHUB_OUTPUT"
+            echo "name=jotter" >> "$GITHUB_OUTPUT"
+            echo "license=Apache-2.0" >> "$GITHUB_OUTPUT"
+            echo "stack=typescript" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore the run folder
+        if: inputs.stage == 'finish'
+        uses: actions/download-artifact@v4
+        with:
+          name: self-rebuild-${{ inputs.target }}-run
+          path: ${{ env.WORK }}/.can-opener
+          run-id: ${{ inputs.from_run }}
+          github-token: ${{ github.token }}
+      - name: Scout, study, and filter
+        if: inputs.stage == 'to-review'
+        working-directory: ${{ env.WORK }}
+        run: |
+          CO="$GITHUB_WORKSPACE/target/release/can-opener"
+          "$CO" terms --accept
+          "$CO" rebuild "${{ steps.target.outputs.url }}" \
+            --name "${{ steps.target.outputs.name }}" \
+            --license "${{ steps.target.outputs.license }}" \
+            --stack "${{ steps.target.outputs.stack }}" \
+            --yes --attest --attest-open-source \
+            --stop-after filter
+      - name: Review, build, verify, and audit
+        if: inputs.stage == 'finish'
+        working-directory: ${{ env.WORK }}
+        env:
+          REVIEWER: ${{ inputs.reviewer }}
+        run: |
+          if [ -z "$REVIEWER" ]; then
+            echo "Set reviewer to approve the review items" >&2
+            exit 1
+          fi
+          CO="$GITHUB_WORKSPACE/target/release/can-opener"
+          "$CO" review --name "$REVIEWER"
+          # Exit 4 means the run paused for the human sign-off after a passing audit, which is
+          # the expected end of this job
+          code=0
+          "$CO" resume --yes --attest --attest-open-source || code=$?
+          if [ "$code" -ne 0 ] && [ "$code" -ne 4 ]; then
+            exit "$code"
+          fi
+      - name: Upload the run folder
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: self-rebuild-${{ inputs.target }}-run
+          path: ${{ env.WORK }}/.can-opener
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Upload the report and parity results
+        if: always() && inputs.stage == 'finish'
+        uses: actions/upload-artifact@v4
+        with:
+          name: self-rebuild-${{ inputs.target }}-report
+          path: |
+            ${{ env.WORK }}/.can-opener/runs/*/audit/REPORT.md
+            ${{ env.WORK }}/.can-opener/runs/*/verify/parity.json
+          if-no-files-found: warn

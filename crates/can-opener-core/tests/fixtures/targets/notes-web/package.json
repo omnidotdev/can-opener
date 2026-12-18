@@ -1,0 +1,9 @@
+{
+  "name": "quillpad",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A tiny notes web app",
+  "scripts": {
+    "start": "bun server.js"
+  }
+}

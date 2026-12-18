@@ -1,0 +1,47 @@
+[package]
+name = "can-opener-core"
+description = "Clean-room rebuild engine for Can-Opener"
+keywords = ["open-source", "foss", "clean-room", "licensing", "compliance"]
+categories = ["development-tools"]
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chromiumoxide = "0.9"
+directories = "6"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ignore = "0.4"
+psl = "2"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sha2 = "0.11"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+toml = "1"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "process", "sync", "io-util"] }
+url = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true
