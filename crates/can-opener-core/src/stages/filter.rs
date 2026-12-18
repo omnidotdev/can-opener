@@ -116,6 +116,8 @@ async fn run_capped(
     provider: &dyn Provider,
     corpus_cap: usize,
 ) -> Result<FilterOutcome> {
+    run.require_attested()?;
+
     let result = run_inner(run, provider, corpus_cap).await;
 
     match result {

@@ -218,6 +218,8 @@ pub async fn run(
     provider: &dyn Provider,
     factory: &dyn SandboxFactory,
 ) -> Result<VerifyOutcome> {
+    run.require_attested()?;
+
     let assets = tempfile::tempdir()?;
     let original = open_original(run, assets.path()).await?;
     let result = run_with(run, provider, factory, original.as_ref(), &sandbox_hosting).await;
@@ -288,6 +290,8 @@ pub async fn run_with(
     original: Option<&OriginalSide>,
     hosting: &Hosting,
 ) -> Result<VerifyOutcome> {
+    run.require_attested()?;
+
     if !run.state.completed.contains(&Stage::Build) {
         return Err(stage_error("Build is not done; run it first"));
     }

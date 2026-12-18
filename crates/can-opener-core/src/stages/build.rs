@@ -331,6 +331,8 @@ pub async fn run(
     provider: &dyn Provider,
     sandbox_factory: &dyn SandboxFactory,
 ) -> Result<BuildOutcome> {
+    run.require_attested()?;
+
     if !run.state.completed.contains(&Stage::Filter) {
         return Err(stage_error("Filter is not done; run it first"));
     }

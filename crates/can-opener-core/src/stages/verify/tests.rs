@@ -111,6 +111,8 @@ fn fixture_with(
 
     completed.extend(done);
 
+    crate::stages::scout::write_test_report(root, false);
+
     let run = Run {
         root: root.to_path_buf(),
         state: RunState {
@@ -120,7 +122,9 @@ fn fixture_with(
             completed,
             terms_version: TERMS_VERSION.to_owned(),
             terms_accepted_at: String::new(),
-            attestations: Vec::new(),
+            attestations: vec![crate::terms::Attestation::confirm(
+                crate::terms::AttestationKind::Standard,
+            )],
             created_at: "2026-12-17T15:30:00Z".to_owned(),
             sign_off: None,
         },

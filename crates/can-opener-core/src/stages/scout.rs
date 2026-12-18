@@ -243,6 +243,33 @@ fn client(timeout: Duration) -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// Write a closed-license Scout report under `root`, for fixtures of later stages
+#[cfg(test)]
+pub(crate) fn write_test_report(root: &std::path::Path, open_source: bool) {
+    let report = ScoutReport {
+        license: LicenseInfo {
+            id: open_source.then(|| "MIT".to_owned()),
+            source: None,
+            kind: if open_source {
+                LicenseKind::OpenSource
+            } else {
+                LicenseKind::ProprietaryOrUnknown
+            },
+        },
+        is_open_source: open_source,
+        alternatives: Vec::new(),
+        forks: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    std::fs::create_dir_all(root.join("scout")).unwrap();
+    std::fs::write(
+        root.join("scout/report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+}
+
 fn stage_error(reason: impl Into<String>) -> Error {
     Error::Stage {
         stage: "scout",

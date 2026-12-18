@@ -69,6 +69,7 @@ pub struct StudyOutcome {
 /// Returns [`Error::Stage`] when there is no source folder, the raw spec has no features, or more
 /// than three sections are empty, and any provider or I/O error
 pub async fn run_repo(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutcome> {
+    run.require_attested()?;
     run.invalidate_from(Stage::Study)?;
 
     let study = run.dir(Stage::Study)?;
@@ -204,6 +205,8 @@ fn finish(
 /// is not a web app, the raw spec has no features, or more than three sections are empty, and
 /// any provider or I/O error
 pub async fn run_web(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutcome> {
+    run.require_attested()?;
+
     let (start, guard) = web_target(run)?;
     let assets = run.dir(Stage::Study)?.join(ASSETS_DIR);
     let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
@@ -227,6 +230,8 @@ pub async fn run_web_with(
     session: std::sync::Arc<dyn browser::BrowserSession>,
     start: &url::Url,
 ) -> Result<StudyOutcome> {
+    run.require_attested()?;
+
     let guard = web_tools::NavGuard::new(start)
         .ok_or_else(|| stage_error("the web target URL has no host"))?;
     let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
@@ -372,7 +377,9 @@ mod tests {
                 completed: Vec::new(),
                 terms_version: TERMS_VERSION.to_owned(),
                 terms_accepted_at: String::new(),
-                attestations: Vec::new(),
+                attestations: vec![crate::terms::Attestation::confirm(
+                    crate::terms::AttestationKind::Standard,
+                )],
                 created_at: "2026-12-17T15:30:00Z".to_owned(),
                 sign_off: None,
             },

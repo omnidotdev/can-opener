@@ -397,6 +397,54 @@ impl Run {
         saved
     }
 
+    /// Check that every attestation this run needs is on record
+    ///
+    /// The standard attestation is always needed, and the open source one when the Scout report
+    /// says the target is open source. A finished Scout stage with a missing or unreadable report
+    /// is an error, so a damaged run cannot skip the open source attestation
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Blocked`] when an attestation is missing or the Scout report
+    /// cannot be read
+    pub fn require_attested(&self) -> crate::Result<()> {
+        use crate::terms::AttestationKind;
+
+        let has = |kind: AttestationKind| self.state.attestations.iter().any(|a| a.kind == kind);
+
+        if !has(AttestationKind::Standard) {
+            return Err(crate::Error::Blocked(
+                "the standard attestation is missing; resume the run to confirm it".to_owned(),
+            ));
+        }
+
+        if !self.state.completed.contains(&Stage::Scout) {
+            return Ok(());
+        }
+
+        let report = self
+            .dir(Stage::Scout)
+            .ok()
+            .and_then(|dir| std::fs::read(dir.join("report.json")).ok())
+            .and_then(|bytes| {
+                serde_json::from_slice::<crate::stages::scout::ScoutReport>(&bytes).ok()
+            })
+            .ok_or_else(|| {
+                crate::Error::Blocked(
+                    "the scout report is missing or unreadable; run scout again".to_owned(),
+                )
+            })?;
+
+        if report.is_open_source && !has(AttestationKind::OpenSourceTarget) {
+            return Err(crate::Error::Blocked(
+                "the open source target attestation is missing; resume the run to confirm it"
+                    .to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Forget the sign-off (a new audit report needs a new one) and persist; a no-op when unsigned
     ///
     /// # Errors
@@ -904,5 +952,62 @@ mod tests {
 
         assert_eq!(reopened.state.attestations.len(), 2);
         assert_eq!(reopened.state.options.stack, StackChoice::Mirror);
+    }
+
+    fn attested_run(root: &std::path::Path, kinds: &[AttestationKind], scout: Option<bool>) -> Run {
+        let mut state = sample_state("20261217-153000-abcd");
+
+        state.attestations = kinds
+            .iter()
+            .map(|kind| Attestation::confirm(*kind))
+            .collect();
+
+        if let Some(open) = scout {
+            state.completed = vec![Stage::Scout];
+            crate::stages::scout::write_test_report(root, open);
+        }
+
+        Run {
+            root: root.to_path_buf(),
+            state,
+        }
+    }
+
+    #[test]
+    fn require_attested_needs_the_standard_attestation() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = attested_run(dir.path(), &[], None);
+
+        assert!(matches!(run.require_attested(), Err(Error::Blocked(_))));
+    }
+
+    #[test]
+    fn require_attested_passes_for_a_closed_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = attested_run(dir.path(), &[AttestationKind::Standard], Some(false));
+
+        run.require_attested().unwrap();
+    }
+
+    #[test]
+    fn require_attested_needs_the_open_source_one_for_an_open_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = attested_run(dir.path(), &[AttestationKind::Standard], Some(true));
+
+        assert!(matches!(run.require_attested(), Err(Error::Blocked(_))));
+
+        run.state
+            .attestations
+            .push(Attestation::confirm(AttestationKind::OpenSourceTarget));
+        run.require_attested().unwrap();
+    }
+
+    #[test]
+    fn require_attested_fails_closed_without_a_scout_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = attested_run(dir.path(), &[AttestationKind::Standard], Some(true));
+
+        std::fs::remove_file(dir.path().join("scout/report.json")).unwrap();
+        assert!(matches!(run.require_attested(), Err(Error::Blocked(_))));
     }
 }
