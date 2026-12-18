@@ -121,7 +121,7 @@ jobs:
           cat > Formula/can-opener.rb <<'FORMULAEOF'
           class CanOpener < Formula
             desc "Rebuild the tools you use as software you own"
-            homepage "https://can-opener.omni.dev"
+            homepage "https://canopener.omni.dev"
             version "${VERSION}"
             license "Apache-2.0"
 

@@ -1,6 +1,6 @@
 [package]
 name = "can-opener-core"
-description = "Clean-room rebuild engine for Can-Opener"
+description = "Clean-room rebuild engine for Can Opener"
 keywords = ["open-source", "foss", "clean-room", "licensing", "compliance"]
 categories = ["development-tools"]
 readme = "README.md"

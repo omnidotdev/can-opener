@@ -1,6 +1,6 @@
 //! Rebuild target parsing
 
-/// What Can-Opener rebuilds: a git repository or a live web app
+/// What Can Opener rebuilds: a git repository or a live web app
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {

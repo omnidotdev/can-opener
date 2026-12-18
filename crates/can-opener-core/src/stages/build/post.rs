@@ -221,7 +221,7 @@ fn year(created_at: &str) -> String {
 
 fn notice(name: &str, license: &str) -> String {
     format!(
-        "{name}\n\n{NOTICE_TEXT}\n\nLicensed under {license}.\n\nBuilt with Can-Opener (https://can-opener.omni.dev)\n"
+        "{name}\n\n{NOTICE_TEXT}\n\nLicensed under {license}.\n\nBuilt with Can Opener (https://canopener.omni.dev)\n"
     )
 }
 

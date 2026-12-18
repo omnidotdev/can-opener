@@ -1,13 +1,13 @@
 <div align="center">
   <img src="/assets/logo.png" width="100" />
 
-  <h1 align="center">can-opener</h1>
+  <h1 align="center">Can Opener</h1>
 
-[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/products/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
+[Website](https://canopener.omni.dev) | [Docs](https://docs.omni.dev/products/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
 
 </div>
 
-**can-opener** is a command-line tool that rebuilds a tool you use (a source repo or a logged-out web app) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
+**Can Opener** is a command-line tool that rebuilds a tool you use (a source repo or a logged-out web app) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
 
 ## Installation
 
@@ -31,7 +31,7 @@ cargo build --release
 
 ## Usage
 
-Can-Opener rebuilds a tool (a source repo or a logged-out web app) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed.
+Can Opener rebuilds a tool (a source repo or a logged-out web app) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed.
 
 Before the first run, read and accept the terms (`can-opener terms`, then `can-opener terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`).
 

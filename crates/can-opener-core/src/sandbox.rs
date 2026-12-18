@@ -1243,7 +1243,7 @@ fn host_user(build_dir: &Path) -> Result<String> {
 
     if meta.uid() == 0 {
         return Err(Error::Sandbox(
-            "refusing to run the builder as root; run Can-Opener as a non-root user".to_owned(),
+            "refusing to run the builder as root; run Can Opener as a non-root user".to_owned(),
         ));
     }
 

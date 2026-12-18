@@ -1,6 +1,6 @@
 name: Self-rebuild 🥫
 
-# Manual demo run with real models: rebuilds Can-Opener's first CLI (the
+# Manual demo run with real models: rebuilds Can Opener's first CLI (the
 # `feat/v1-pipeline` branch) and the notes fixture, then uploads the reports.
 # Two dispatches per target, because a person must review the clean spec:
 #   1. stage=to-review runs scout to filter and uploads the run folder
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: oven-sh/setup-bun@v2
-      - name: Build Can-Opener
+      - name: Build Can Opener
         run: cargo build --release -p can-opener
       - name: Prepare the target
         id: target

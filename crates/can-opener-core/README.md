@@ -1,8 +1,8 @@
 # can-opener-core
 
-Clean-room rebuild engine for Can-Opener. This crate powers the [`can-opener`](https://crates.io/crates/can-opener) CLI: it holds the rebuild pipeline, model providers, build sandbox, and audit checks.
+Clean-room rebuild engine for Can Opener. This crate powers the [`can-opener`](https://crates.io/crates/can-opener) CLI: it holds the rebuild pipeline, model providers, build sandbox, and audit checks.
 
-See [can-opener.omni.dev](https://can-opener.omni.dev) for more information.
+See [canopener.omni.dev](https://canopener.omni.dev) for more information.
 
 ## License
 

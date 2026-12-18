@@ -168,7 +168,7 @@ fn fixture() -> Fixture {
     put(
         &root,
         "build/NOTICE",
-        "gizmo\n\nIndependent reimplementation. Not affiliated with, endorsed by, or derived from the source code of any other product. Provided as is, without warranty of any kind.\n\nLicensed under Apache-2.0.\n\nBuilt with Can-Opener (https://can-opener.omni.dev)\n",
+        "gizmo\n\nIndependent reimplementation. Not affiliated with, endorsed by, or derived from the source code of any other product. Provided as is, without warranty of any kind.\n\nLicensed under Apache-2.0.\n\nBuilt with Can Opener (https://canopener.omni.dev)\n",
     );
 
     // What the earlier stages left

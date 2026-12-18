@@ -9,7 +9,7 @@ rust-version = "1.88"
 authors = ["Omni <team@omni.dev>"]
 license = "Apache-2.0"
 repository = "https://github.com/omnidotdev/can-opener"
-homepage = "https://can-opener.omni.dev"
+homepage = "https://canopener.omni.dev"
 
 [workspace.dependencies]
 can-opener-core = { path = "crates/can-opener-core", version = "0.1.0" }

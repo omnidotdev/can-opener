@@ -1,4 +1,4 @@
-//! Can-Opener command line
+//! Can Opener command line
 
 mod cli;
 mod commands;
