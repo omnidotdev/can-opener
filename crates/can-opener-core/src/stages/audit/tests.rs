@@ -1371,6 +1371,55 @@ fn a_large_scaffold_named_file_is_not_exempt() {
 }
 
 #[test]
+fn list_style_dotfiles_are_scaffold() {
+    let ignore = "node_modules
+dist
+.env
+coverage
+build
+*.log
+.DS_Store
+"
+    .to_string();
+    let tail = "tmp-a
+tmp-b
+tmp-c
+";
+
+    // A typical gitignore sharing many entries with the original passes
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/.gitignore", &ignore);
+    fx.rebuild(".gitignore", format!("{ignore}{tail}"));
+    fx.audit().unwrap();
+
+    // A 400-line copy fails on size
+    let big = vec!["generated/path/out"; 400].join(
+        "
+",
+    );
+    let mut fx = fixture();
+
+    put(fx.root(), "study/source/.gitignore", &big);
+    fx.rebuild(".gitignore", &big);
+    assert!(has(&failed(fx.audit()).1, "code clones"));
+
+    // A long copied prose block fails
+    let prose = "# the quick brown fox jumps over the lazy dog while the quiet river runs past \
+                 the old stone mill and every morning the farmers carry baskets of ripe apples \
+                 down the winding road toward the market square\n";
+    let mut fx = fixture();
+
+    put(
+        fx.root(),
+        "study/source/.gitignore",
+        format!("dist\n{prose}"),
+    );
+    fx.rebuild(".gitignore", format!("node_modules\n{prose}"));
+    assert!(has(&failed(fx.audit()).1, "code clones"));
+}
+
+#[test]
 fn loose_name_prefixes_are_not_scaffolding() {
     use crate::audit::winnow::is_scaffold_name;
 

@@ -217,6 +217,22 @@ const RC_EXTENSIONS: [&str; 7] = ["json", "json5", "js", "cjs", "mjs", "yaml", "
 /// Tools with an rc file
 const RC_TOOLS: [&str; 4] = ["eslint", "prettier", "babel", "stylelint"];
 
+/// List-style dotfiles that are scaffolding: a rebuild written from the spec legitimately lists
+/// much the same entries
+const LIST_DOTFILES: [&str; 11] = [
+    ".gitignore",
+    ".dockerignore",
+    ".npmignore",
+    ".prettierignore",
+    ".eslintignore",
+    ".gitattributes",
+    ".editorconfig",
+    ".nvmrc",
+    ".node-version",
+    ".tool-versions",
+    ".python-version",
+];
+
 /// Most lines of a scaffold file that is left out of the comparison
 const SCAFFOLD_MAX_LINES: usize = 200;
 
@@ -271,6 +287,7 @@ pub fn is_scaffold_name(path: &str) -> bool {
             && (has_extension(&name, "yml") || has_extension(&name, "yaml")))
         || name == ".env.example"
         || name == "setup.cfg"
+        || LIST_DOTFILES.contains(&name.as_str())
 }
 
 /// Whether a scaffold-named file is small enough to be left out of the comparison: under 200

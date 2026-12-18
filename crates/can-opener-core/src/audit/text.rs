@@ -179,6 +179,12 @@ pub fn text_of<'a>(path: &str, text: &'a str) -> Option<Cow<'a, str>> {
         }
     } else {
         let Some(family) = family_of(path) else {
+            // A list-style scaffold dotfile is exempt from the prose check; the clone check
+            // still compares it
+            if is_scaffold_name(path) {
+                return None;
+            }
+
             // A text file with no known family (a stylesheet, a template, an unknown extension)
             // counts whole, as prose; SVG is compared by the image check
             return (ext != "svg" && !text.trim().is_empty()).then_some(Cow::Borrowed(text));
