@@ -71,7 +71,7 @@ impl RobotsCache {
         }
     }
 
-    /// Whether robots.txt lets Can-Opener fetch `url` (path and query)
+    /// Whether robots.txt lets Can Opener fetch `url` (path and query)
     pub async fn allows(&self, url: &Url) -> bool {
         let Some(host) = url.host_str() else {
             return false;

@@ -7,7 +7,7 @@ use can_opener_core::run::{Stage, Toggle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
-#[command(name = "can-opener")]
+#[command(name = "can")]
 #[command(about = "Rebuild any tool as an independent open source reimplementation")]
 #[command(version)]
 pub struct Cli {
@@ -21,8 +21,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Rebuild a source repo or a web app: scout, study, filter, build, verify, audit
-    Rebuild(RebuildArgs),
+    /// Rebuild a tool (a source repo or a web app) as your own independent open source version
+    Open(RebuildArgs),
     /// Continue the latest (or a given) run from its next stage
     Resume(ResumeArgs),
     /// Show the stages, stack, parity, audit result, and sign-off of a run

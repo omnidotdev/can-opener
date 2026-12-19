@@ -97,7 +97,7 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     // "not open source" would skip the open source attestation
     let scout_report = show::read_scout(run).ok_or_else(|| {
         CliError::failed(format!(
-            "The scout report of run {id} is missing or unreadable, so the license of the target is unknown. Start again with `can-opener rebuild`, or re-run scout for this target."
+            "The scout report of run {id} is missing or unreadable, so the license of the target is unknown. Start again with `can open`, or re-run scout for this target."
         ))
     })?;
 
@@ -155,7 +155,7 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     if gates.stops_after(Stage::Filter) {
         if filter::needs_review(run)? && !build::is_review_approved(run)? {
             println!(
-                "  The spec has items for review. Run `can-opener review {id}`, then `can-opener resume {id}`."
+                "  The spec has items for review. Run `can review {id}`, then `can resume {id}`."
             );
         }
 
@@ -283,7 +283,7 @@ async fn check_prereqs(run: &Run, gates: &Gates) -> CliResult<()> {
 
 fn stopped(run: &Run, stage: Stage) {
     println!(
-        "Stopped after {}. Continue with `can-opener resume {}`.",
+        "Stopped after {}. Continue with `can resume {}`.",
         stage.name(),
         run.state.id
     );
@@ -303,7 +303,7 @@ async fn timed<T>(label: &str, work: impl Future<Output = Result<T, CoreError>>)
 fn check_yes_review(run: &Run, gates: &Gates) -> CliResult<()> {
     if gates.yes_review && !filter::can_skip_review(run) {
         return Err(CliError::failed(
-            "--yes-review is not allowed here. It needs a target whose license was detected as closed, with no open project of the same name, and this one is open source, has no detected license, or is a web app. Review the spec yourself with `can-opener review`.",
+            "--yes-review is not allowed here. It needs a target whose license was detected as closed, with no open project of the same name, and this one is open source, has no detected license, or is a web app. Review the spec yourself with `can review`.",
         ));
     }
 
@@ -365,7 +365,7 @@ fn attest(
 
         if !confirmed {
             return Err(CliError::failed(
-                "Not confirmed, so nothing was studied. Resume with `can-opener resume` when you are ready.",
+                "Not confirmed, so nothing was studied. Resume with `can resume` when you are ready.",
             ));
         }
 
@@ -432,7 +432,7 @@ fn review_gate(ctx: &Ctx, run: &Run, gates: &Gates) -> CliResult<()> {
 
     if !ctx.interactive {
         return Err(CliError::paused(format!(
-            "Review needed before the build. Run `can-opener review {id}`, then `can-opener resume {id}`."
+            "Review needed before the build. Run `can review {id}`, then `can resume {id}`."
         )));
     }
 
@@ -484,7 +484,7 @@ fn sign_off(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
         (None, true) => ui::ask("Type your name to sign off", false)?,
         (None, false) => {
             return Err(CliError::paused(format!(
-                "The audit passed. Sign off with `can-opener sign-off {} --name <YOUR NAME>`.",
+                "The audit passed. Sign off with `can sign-off {} --name <YOUR NAME>`.",
                 run.state.id
             )));
         }

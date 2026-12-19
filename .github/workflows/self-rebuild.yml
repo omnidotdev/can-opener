@@ -1,12 +1,12 @@
 name: Self-rebuild 🥫
 
-# Manual demo run with real models: rebuilds Can-Opener's first CLI (the
+# Manual demo run with real models: rebuilds Can Opener's first CLI (the
 # `feat/v1-pipeline` branch) and the notes fixture, then uploads the reports.
 # Two dispatches per target, because a person must review the clean spec:
 #   1. stage=to-review runs scout to filter and uploads the run folder
 #   2. read filter/REVIEW.md in that artifact, then dispatch stage=finish with
 #      from_run=<run id of step 1> and reviewer=<your name>
-# The report is not signed here; sign it locally with `can-opener sign-off`
+# The report is not signed here; sign it locally with `can sign-off`
 
 on:
   workflow_dispatch:
@@ -57,7 +57,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: oven-sh/setup-bun@v2
-      - name: Build Can-Opener
+      - name: Build Can Opener
         run: cargo build --release -p can-opener
       - name: Prepare the target
         id: target
@@ -90,9 +90,9 @@ jobs:
         if: inputs.stage == 'to-review'
         working-directory: ${{ env.WORK }}
         run: |
-          CO="$GITHUB_WORKSPACE/target/release/can-opener"
+          CO="$GITHUB_WORKSPACE/target/release/can"
           "$CO" terms --accept
-          "$CO" rebuild "${{ steps.target.outputs.url }}" \
+          "$CO" open "${{ steps.target.outputs.url }}" \
             --name "${{ steps.target.outputs.name }}" \
             --license "${{ steps.target.outputs.license }}" \
             --stack "${{ steps.target.outputs.stack }}" \
@@ -108,7 +108,7 @@ jobs:
             echo "Set reviewer to approve the review items" >&2
             exit 1
           fi
-          CO="$GITHUB_WORKSPACE/target/release/can-opener"
+          CO="$GITHUB_WORKSPACE/target/release/can"
           "$CO" review --name "$REVIEWER"
           # Exit 4 means the run paused for the human sign-off after a passing audit, which is
           # the expected end of this job

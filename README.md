@@ -1,13 +1,13 @@
 <div align="center">
   <img src="/assets/logo.png" width="100" />
 
-  <h1 align="center">can-opener</h1>
+  <h1 align="center">Can Opener</h1>
 
-[Website](https://can-opener.omni.dev) | [Docs](https://docs.omni.dev/products/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
+[Website](https://canopener.omni.dev) | [Docs](https://docs.omni.dev/products/can-opener) | [Feedback](https://backfeed.omni.dev/workspaces/omni/projects/can-opener) | [Discord](https://discord.gg/omnidotdev) | [X](https://x.com/omnidotdev) | [Threads](https://www.threads.com/@omnidotdev)
 
 </div>
 
-**can-opener** is a command-line tool that rebuilds a tool you use (a source repo or a logged-out web app) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
+**Can Opener** is a command-line tool that rebuilds a tool you use (a source repo or a logged-out web app) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
 
 ## Installation
 
@@ -26,26 +26,26 @@ Building from source requires Rust 1.88+ and a C compiler (for `aws-lc-sys`).
 git clone https://github.com/omnidotdev/can-opener
 cd can-opener
 cargo build --release
-# Binary will be at target/release/can-opener
+# Binary will be at target/release/can
 ```
 
 ## Usage
 
-Can-Opener rebuilds a tool (a source repo or a logged-out web app) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed.
+Can Opener rebuilds a tool (a source repo or a logged-out web app) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed. The installed command is `can`.
 
-Before the first run, read and accept the terms (`can-opener terms`, then `can-opener terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`).
+Before the first run, read and accept the terms (`can terms`, then `can terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`).
 
 ```sh
-can-opener terms --accept
+can terms --accept
 export SYNAPSE_API_KEY=...          # an Omni Synapse key, or: ANTHROPIC_API_KEY
 
-can-opener rebuild https://github.com/acme/widget --name gizmo
-can-opener rebuild https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
+can open https://github.com/acme/widget --name gizmo
+can open https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
 ```
 
 | Command | What it does |
 | --- | --- |
-| `rebuild <TARGET> --name <NAME>` | Run every stage. `--license` (default Apache-2.0), `--stack mirror\|typescript\|rust\|python\|go\|"<description>"`, `--toggle no-telemetry,offline,self-host,none` (default: all three; `none` turns them all off), `--sample-export <FILE>`, `--stop-after <STAGE>`, `--sign-off <NAME>` |
+| `open <TARGET> --name <NAME>` | Run every stage. `--license` (default Apache-2.0), `--stack mirror\|typescript\|rust\|python\|go\|"<description>"`, `--toggle no-telemetry,offline,self-host,none` (default: all three; `none` turns them all off), `--sample-export <FILE>`, `--stop-after <STAGE>`, `--sign-off <NAME>` |
 | `resume [RUN_ID]` | Continue the latest (or given) run from its next stage |
 | `status [RUN_ID]` | Stages done, stack, parity, audit result, sign-off, and token use |
 | `scout <TARGET>` | License and open alternatives only |
@@ -61,13 +61,13 @@ Model flags: `--provider synapse|anthropic|openai-compatible` (default: `synapse
 
 ### Gates
 
-- Terms: every command except `terms` needs accepted terms. In a terminal the first run shows them and asks; elsewhere run `can-opener terms --accept`.
+- Terms: every command except `terms` needs accepted terms. In a terminal the first run shows them and asks; elsewhere run `can terms --accept`.
 - Attestations: before Study you confirm the standard attestation by typing `yes`. A resumed run asks again for any attestation missing from its record, and a run whose Scout report is missing or unreadable stops, because the target's license is then unknown. For a target with no detected license, the Scout alternatives are shown before the attestation. Without a terminal, pass `--attest` (the text is printed first). Open source targets also need `--attest-open-source`, after Scout shows the existing project, forks, and alternatives.
-- Review: when Filter leaves items in `REVIEW.md`, a terminal run shows them and asks for your name. Without a terminal the run stops with exit code 4; run `can-opener review <run>`, then `can-opener resume <run>`. `--yes-review` skips this only for targets whose license was detected as closed, never for open source, unknown-license, or web targets.
-- Sign-off: after the audit passes you type your name (or pass `--sign-off <NAME>`). Without a name the run stops with exit code 4; run `can-opener sign-off <run> --name <NAME>`, then `can-opener resume <run>`.
+- Review: when Filter leaves items in `REVIEW.md`, a terminal run shows them and asks for your name. Without a terminal the run stops with exit code 4; run `can review <run>`, then `can resume <run>`. `--yes-review` skips this only for targets whose license was detected as closed, never for open source, unknown-license, or web targets.
+- Sign-off: after the audit passes you type your name (or pass `--sign-off <NAME>`). Without a name the run stops with exit code 4; run `can sign-off <run> --name <NAME>`, then `can resume <run>`.
 - `--yes` accepts the defaults for the license, toggle (all three on), and stack pickers. It never skips the terms, the attestations, the review, or the sign-off.
 
-Press Ctrl-C to stop; the run stays resumable with `can-opener resume <run>`. The sandbox containers and network of the run are removed on a best-effort basis, and a second Ctrl-C exits at once.
+Press Ctrl-C to stop; the run stays resumable with `can resume <run>`. The sandbox containers and network of the run are removed on a best-effort basis, and a second Ctrl-C exits at once.
 
 ### Exit codes
 

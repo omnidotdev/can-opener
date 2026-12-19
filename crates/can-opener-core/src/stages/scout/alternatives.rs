@@ -336,7 +336,7 @@ struct Rule {
     pattern: String,
 }
 
-/// Rules that apply to Can-Opener: its own group when present, else the `*` groups
+/// Rules that apply to Can Opener: its own group when present, else the `*` groups
 fn robots_rules(robots: &str) -> Vec<Rule> {
     let robots = robots.strip_prefix('\u{feff}').unwrap_or(robots);
     let mut groups: Vec<(Vec<String>, Vec<Rule>)> = Vec::new();
@@ -402,7 +402,7 @@ fn rule_match_len(pattern: &str, path: &str) -> Option<usize> {
     Regex::new(&expr).ok()?.is_match(path).then_some(body.len())
 }
 
-/// Whether robots.txt content lets Can-Opener fetch `path` (with any query)
+/// Whether robots.txt content lets Can Opener fetch `path` (with any query)
 ///
 /// The longest matching rule wins and `Allow` wins a tie; empty `Disallow` rules are ignored
 pub fn robots_allows(robots: &str, path: &str) -> bool {

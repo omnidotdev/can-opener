@@ -1,4 +1,4 @@
-//! Can-Opener core: the clean-room rebuild pipeline
+//! Can Opener core: the clean-room rebuild pipeline
 
 pub mod agent;
 pub mod audit;

@@ -168,7 +168,7 @@ fn fixture() -> Fixture {
     put(
         &root,
         "build/NOTICE",
-        "gizmo\n\nIndependent reimplementation. Not affiliated with, endorsed by, or derived from the source code of any other product. Provided as is, without warranty of any kind.\n\nLicensed under Apache-2.0.\n\nBuilt with Can-Opener (https://can-opener.omni.dev)\n",
+        "gizmo\n\nIndependent reimplementation. Not affiliated with, endorsed by, or derived from the source code of any other product. Provided as is, without warranty of any kind.\n\nLicensed under Apache-2.0.\n\nBuilt with Can Opener (https://canopener.omni.dev)\n",
     );
 
     // What the earlier stages left
@@ -1063,7 +1063,7 @@ fn a_build_change_after_the_audit_blocks_the_sign_off() {
     match sign_off(&mut fx.run, "Pat") {
         Err(Error::Stage { reason, .. }) => {
             assert!(reason.contains("build changed"), "{reason}");
-            assert!(reason.contains("can-opener audit"), "{reason}");
+            assert!(reason.contains("can audit"), "{reason}");
         }
         other => panic!("expected a refusal, got {other:?}"),
     }

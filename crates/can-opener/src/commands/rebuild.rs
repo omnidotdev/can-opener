@@ -1,4 +1,4 @@
-//! The `rebuild`, `spec`, and `resume` commands
+//! The `open`, `spec`, and `resume` commands
 
 use can_opener_core::audit::leak::{self, ForbiddenNames};
 use can_opener_core::license;

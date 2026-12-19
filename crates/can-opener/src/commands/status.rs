@@ -66,9 +66,9 @@ pub fn run(ctx: &Ctx, run_id: Option<&str>) -> CliResult<()> {
     }
 
     match run.next_stage() {
-        Some(_) => println!("\nContinue with `can-opener resume {}`.", state.id),
+        Some(_) => println!("\nContinue with `can resume {}`.", state.id),
         None if state.sign_off.is_none() => {
-            println!("\nSign off with `can-opener sign-off {}`.", state.id);
+            println!("\nSign off with `can sign-off {}`.", state.id);
         }
         None => {}
     }

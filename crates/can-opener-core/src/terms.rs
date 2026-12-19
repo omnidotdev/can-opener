@@ -31,7 +31,7 @@ pub struct Acceptance {
     pub accepted_at: String,
 }
 
-/// Directory holding Can-Opener's user config: `CAN_OPENER_CONFIG_DIR` if set, else the platform config dir
+/// Directory holding Can Opener's user config: `CAN_OPENER_CONFIG_DIR` if set, else the platform config dir
 ///
 /// # Errors
 ///
@@ -129,7 +129,7 @@ impl AttestationKind {
     pub const fn text(self) -> &'static str {
         match self {
             Self::Standard => {
-                "I have the right to study this target and to use what I build. I will not use Can-Opener to bypass DRM, license checks, paywalls, or access controls, and I will not use the original's name, logos, or other trademarks. I am solely responsible for how I use the output."
+                "I have the right to study this target and to use what I build. I will not use Can Opener to bypass DRM, license checks, paywalls, or access controls, and I will not use the original's name, logos, or other trademarks. I am solely responsible for how I use the output."
             }
             Self::OpenSourceTarget => {
                 "This target is already open source. I have reviewed the existing project and its forks and still want an independent reimplementation."
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn terms_text_is_embedded() {
-        assert!(TERMS_TEXT.contains("Can-Opener Terms of Use (draft)"));
+        assert!(TERMS_TEXT.contains("Can Opener Terms of Use (draft)"));
         assert!(TERMS_TEXT.contains("https://omni.dev/legal"));
     }
 
@@ -271,7 +271,7 @@ mod tests {
             (
                 "standard",
                 AttestationKind::Standard.text(),
-                "fd5668503025b3be907996fb2a91d88942ef46d0bea7d9c3e60ef3253825c281",
+                "4de3fab20924c9af37149ef34d68119af0d1f52aa27a8621370f3f472fef09e9",
             ),
             (
                 "open source target",

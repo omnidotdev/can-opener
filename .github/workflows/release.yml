@@ -55,7 +55,7 @@ jobs:
       - name: Package
         run: |
           cd target/${{ matrix.target }}/release
-          tar -czvf can-opener-${{ matrix.target }}.tar.gz can-opener
+          tar -czvf can-opener-${{ matrix.target }}.tar.gz can
           mv can-opener-${{ matrix.target }}.tar.gz ../../../
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -121,7 +121,7 @@ jobs:
           cat > Formula/can-opener.rb <<'FORMULAEOF'
           class CanOpener < Formula
             desc "Rebuild the tools you use as software you own"
-            homepage "https://can-opener.omni.dev"
+            homepage "https://canopener.omni.dev"
             version "${VERSION}"
             license "Apache-2.0"
 
@@ -148,11 +148,11 @@ jobs:
             end
 
             def install
-              bin.install "can-opener"
+              bin.install "can"
             end
 
             test do
-              assert_match version.to_s, shell_output("#{bin}/can-opener --version")
+              assert_match version.to_s, shell_output("#{bin}/can --version")
             end
           end
           FORMULAEOF

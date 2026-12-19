@@ -78,7 +78,7 @@ fn writes_every_file_with_markers() {
     assert!(notice.contains(NOTICE_TEXT));
     assert!(notice.contains("Inkwell"));
     assert!(notice.contains("MIT"));
-    assert!(notice.contains("Built with Can-Opener (https://can-opener.omni.dev)"));
+    assert!(notice.contains("Built with Can Opener (https://canopener.omni.dev)"));
 
     let readme = read(&run, "README.md");
     assert!(readme.starts_with("# Inkwell\n"));

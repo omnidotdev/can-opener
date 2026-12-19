@@ -49,7 +49,7 @@ impl Env {
     }
 
     fn cmd(&self) -> Command {
-        let mut cmd = Command::cargo_bin("can-opener").unwrap();
+        let mut cmd = Command::cargo_bin("can").unwrap();
 
         cmd.env("CAN_OPENER_CONFIG_DIR", &self.config)
             .env("CAN_OPENER_CACHE_DIR", self.config.join("cache"))
@@ -74,7 +74,7 @@ impl Env {
     fn rebuild(&self, name: &str) -> Command {
         let mut cmd = self.cmd();
 
-        cmd.args(["rebuild"]).arg(&self.repo).args(["--name", name]);
+        cmd.args(["open"]).arg(&self.repo).args(["--name", name]);
         cmd
     }
 }
@@ -197,14 +197,14 @@ fn commands_refuse_without_accepted_terms() {
             .args(args)
             .assert()
             .code(1)
-            .stderr(predicate::str::contains("can-opener terms --accept"));
+            .stderr(predicate::str::contains("can terms --accept"));
     }
 
     env.rebuild("zenith")
         .arg("--yes")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("can-opener terms --accept"));
+        .stderr(predicate::str::contains("can terms --accept"));
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn name_is_required() {
 
     env.accept();
     env.cmd()
-        .arg("rebuild")
+        .arg("open")
         .arg(&env.repo)
         .assert()
         .failure()
@@ -392,7 +392,7 @@ fn resume_with_a_deleted_scout_report_errors() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains("scout report"))
-        .stderr(predicate::str::contains("can-opener rebuild"));
+        .stderr(predicate::str::contains("can open"));
 
     assert_eq!(attested(&env, &run.state.id).len(), 0);
 }
@@ -509,7 +509,7 @@ fn stop_after_scout_leaves_a_resumable_run() {
         .assert()
         .success()
         .stdout(predicate::str::contains("License: not detected"))
-        .stdout(predicate::str::contains("can-opener resume"));
+        .stdout(predicate::str::contains("can resume"));
 
     env.cmd()
         .arg("status")
@@ -666,7 +666,7 @@ fn resume_stops_at_review_with_exit_four() {
         .args(["resume", &run.state.id])
         .assert()
         .code(4)
-        .stderr(predicate::str::contains("can-opener review"));
+        .stderr(predicate::str::contains("can review"));
 }
 
 #[test]

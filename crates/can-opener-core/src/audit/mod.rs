@@ -34,7 +34,7 @@ pub fn verify_report(run: &Run) -> Result<Report> {
 
     if report.compute_sha256() != report.report_sha256 {
         return Err(sign_error(
-            "the audit report was changed after it was written; run `can-opener audit` again",
+            "the audit report was changed after it was written; run `can audit` again",
         ));
     }
 
@@ -43,7 +43,7 @@ pub fn verify_report(run: &Run) -> Result<Report> {
 
         if now.is_none_or(|hash| hash.sha256 != artifact.sha256) {
             return Err(sign_error(&format!(
-                "`{}` changed after the audit; run `can-opener audit` again",
+                "`{}` changed after the audit; run `can audit` again",
                 artifact.path
             )));
         }
@@ -53,7 +53,7 @@ pub fn verify_report(run: &Run) -> Result<Report> {
 
     if crate::stages::audit::build_tree(&build)? != report.build_tree_sha256 {
         return Err(sign_error(
-            "the build changed since the audit; run `can-opener audit` again",
+            "the build changed since the audit; run `can audit` again",
         ));
     }
 
@@ -66,7 +66,7 @@ pub fn verify_report(run: &Run) -> Result<Report> {
             || std::fs::read(build.join(files::PROVENANCE_FILE))? != markdown
         {
             return Err(sign_error(
-                "REPORT.md or PROVENANCE.md was changed after the audit; run `can-opener audit` again",
+                "REPORT.md or PROVENANCE.md was changed after the audit; run `can audit` again",
             ));
         }
     }

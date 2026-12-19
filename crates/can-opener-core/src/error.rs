@@ -5,7 +5,7 @@
 #[non_exhaustive]
 pub enum Error {
     /// The user has not accepted the terms
-    #[error("terms not accepted (run `can-opener terms --accept`)")]
+    #[error("terms not accepted (run `can terms --accept`)")]
     TermsNotAccepted,
     /// The user declined a required attestation
     #[error("attestation declined")]
@@ -40,7 +40,7 @@ pub enum Error {
     },
     /// The token budget of a stage was spent
     #[error(
-        "token budget of {budget} tokens exceeded ({spent} used). Run `can-opener resume` to run the stage again with a fresh budget"
+        "token budget of {budget} tokens exceeded ({spent} used). Run `can resume` to run the stage again with a fresh budget"
     )]
     BudgetExceeded {
         /// Tokens the stage may use
@@ -188,6 +188,6 @@ mod tests {
     fn terms_not_accepted_mentions_accept_command() {
         let message = Error::TermsNotAccepted.to_string();
 
-        assert!(message.contains("can-opener terms --accept"));
+        assert!(message.contains("can terms --accept"));
     }
 }

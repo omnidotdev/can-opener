@@ -1,4 +1,4 @@
-//! Can-Opener command line
+//! Can Opener command line
 
 mod cli;
 mod commands;
@@ -42,7 +42,7 @@ fn report(error: &CliError) {
         CliError::Failed(message) => eprintln!("error: {message}"),
         CliError::Paused(message) | CliError::AuditFailed(message) => eprintln!("{message}"),
         CliError::Interrupted(Some(run)) => {
-            eprintln!("\nStopped. Resume with `can-opener resume {run}`.");
+            eprintln!("\nStopped. Resume with `can resume {run}`.");
         }
         CliError::Interrupted(None) => eprintln!("\nStopped."),
     }
