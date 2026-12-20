@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(name = "can")]
 #[command(about = "Rebuild any tool as an independent open source reimplementation")]
-#[command(version)]
+#[command(version, arg_required_else_help = true)]
 pub struct Cli {
     /// Folder that holds `.can-opener/` (default: the current directory)
     #[arg(long, global = true, default_value = ".")]

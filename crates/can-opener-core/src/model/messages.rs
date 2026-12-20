@@ -43,7 +43,7 @@ impl MessagesClient {
     /// # Errors
     ///
     /// Returns [`Error::Config`] for a provider that does not speak the Messages API, missing
-    /// Anthropic credentials, or credentials that cannot be sent as a header, and
+    /// credentials, or credentials that cannot be sent as a header, and
     /// [`Error::Http`] when the HTTP client cannot be built
     pub fn new(config: &ModelConfig, credentials: Credentials) -> Result<Self> {
         if config.provider == ProviderKind::OpenaiCompatible {
@@ -52,10 +52,13 @@ impl MessagesClient {
             ));
         }
 
-        if config.provider == ProviderKind::Anthropic && matches!(credentials, Credentials::None) {
+        if matches!(credentials, Credentials::None) {
             return Err(Error::Config(
-                "no Anthropic credentials (set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)"
-                    .to_owned(),
+                match config.provider {
+                    ProviderKind::Synapse => "no Synapse API key (set SYNAPSE_API_KEY)",
+                    _ => "no Anthropic credentials (set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN)",
+                }
+                .to_owned(),
             ));
         }
 

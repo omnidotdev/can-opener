@@ -75,9 +75,9 @@ fn env_secret(name: &str) -> Option<Secret> {
 const fn login_hint(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::Anthropic => {
-            "Set SYNAPSE_API_KEY (an Omni Synapse key) or ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN)."
+            "Or set SYNAPSE_API_KEY to use an Omni Synapse key: create one at https://synapse.omni.dev/dashboard/keys"
         }
-        ProviderKind::Synapse => "Set SYNAPSE_API_KEY.",
+        ProviderKind::Synapse => "Create a key at https://synapse.omni.dev/dashboard/keys",
         ProviderKind::OpenaiCompatible => "Set OPENAI_API_KEY if your endpoint needs a key.",
     }
 }

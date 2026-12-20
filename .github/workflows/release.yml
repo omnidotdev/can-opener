@@ -19,11 +19,13 @@ jobs:
       timeout-minutes: 15
       fetch-depth: 0
       install-command: bun install
-      version-script: "bun run version && cargo update --workspace && git add Cargo.toml Cargo.lock"
+      # The version script runs without a shell, so `cargo update` lives in the package.json script
+      rust-toolchain: stable
+      version-script: bun run version
       publish-script: "echo \"Publishing can-opener@$(jq -r '.version' package.json)\""
       pr-title: "chore(release): version packages"
       commit-message: "chore(release): version packages"
-      version-commit-files: CHANGELOG.md Cargo.toml package.json
+      version-commit-files: CHANGELOG.md Cargo.toml Cargo.lock package.json
 
   build:
     name: Build ${{ matrix.target }} 🔨
@@ -96,7 +98,7 @@ jobs:
           echo "${BODY}" >> "$GITHUB_OUTPUT"
           echo "${EOF}" >> "$GITHUB_OUTPUT"
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: v${{ steps.version.outputs.version }}

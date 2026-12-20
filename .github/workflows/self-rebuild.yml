@@ -39,8 +39,8 @@ permissions:
 jobs:
   rebuild:
     name: Rebuild ${{ inputs.target }} (${{ inputs.stage }})
-    # Needs Docker and Chromium on the runner
-    runs-on: omni-private
+    # Needs Docker and Chromium on the runner. The omni-private group refuses public repos
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
     timeout-minutes: 240
     env:
       # Synapse is used when its key is set, otherwise the Anthropic API
