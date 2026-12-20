@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="/assets/logo.png" width="100" />
+  <img src="https://catalog-assets.fractalusercontent.com/logos/can-opener/ca6ca770ac51/mark-512.png" width="100" alt="Can Opener" />
 
   <h1 align="center">Can Opener</h1>
 
