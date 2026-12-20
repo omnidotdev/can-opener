@@ -101,11 +101,6 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
         ))
     })?;
 
-    // Refuse --yes-review right after Scout, before Study and Filter spend tokens
-    if gates.yes_review && !build::is_review_approved(run)? {
-        check_yes_review(run, gates)?;
-    }
-
     // Always checked, whichever stages are done, so a run resumed with empty attestations asks again
     attest(ctx, run, gates, &scout_report, scout_shown)?;
 
