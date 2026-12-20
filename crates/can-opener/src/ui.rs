@@ -126,25 +126,32 @@ pub fn format_tokens(count: u64) -> String {
     }
 }
 
+/// List prices in US dollars per million tokens: (model id part, input, output, cache read).
+/// The most specific id comes first, so `claude-opus-5-5` matches before `claude-opus-5`
+const PRICES: &[(&str, f64, f64, f64)] = &[
+    ("claude-fable-5-2", 8.0, 40.0, 0.20),
+    ("claude-fable-5", 10.0, 50.0, 0.25),
+    ("claude-opus-5-5", 4.0, 20.0, 0.20),
+    ("claude-opus", 5.0, 25.0, 0.50),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
+    ("claude-sonnet-5", 2.0, 10.0, 0.20),
+    ("claude-sonnet", 3.0, 15.0, 0.30),
+    ("claude-haiku-5-5", 0.10, 0.50, 0.01),
+    ("claude-haiku", 1.0, 5.0, 0.10),
+];
+
 #[allow(clippy::suboptimal_flops)]
-/// Rough cost in US dollars from a small price table; `None` for an unknown model
+/// Rough cost in US dollars from list prices; `None` for an unknown model
 pub fn estimate_cost(model: &str, usage: &Usage) -> Option<f64> {
     let lower = model.to_ascii_lowercase();
-    let (input, output) = if lower.contains("opus") {
-        (5.0, 25.0)
-    } else if lower.contains("sonnet") {
-        (3.0, 15.0)
-    } else if lower.contains("haiku") {
-        (1.0, 5.0)
-    } else {
-        return None;
-    };
+    let &(_, input, output, cache_read) = PRICES.iter().find(|(id, ..)| lower.contains(id))?;
 
     #[allow(clippy::cast_precision_loss)]
     let tokens = |count: u64| count as f64 / 1_000_000.0;
+    // Cache writes use the 5 minute rate, 1.25 times the input price
     let cost = tokens(usage.input_tokens) * input
         + tokens(usage.output_tokens) * output
-        + tokens(usage.cache_read_input_tokens) * input * 0.1
+        + tokens(usage.cache_read_input_tokens) * cache_read
         + tokens(usage.cache_creation_input_tokens) * input * 1.25;
 
     Some(cost)
@@ -180,14 +187,28 @@ mod tests {
     use super::{estimate_cost, format_tokens};
 
     #[test]
-    fn opus_costs_five_and_twenty_five_per_million() {
+    fn opus_5_5_costs_four_and_twenty_per_million() {
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_input_tokens: 1_000_000,
+            ..Usage::default()
+        };
+
+        let cost = estimate_cost("claude-opus-5-5", &usage).unwrap();
+
+        assert!((cost - 24.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn older_opus_keeps_its_own_price() {
         let usage = Usage {
             input_tokens: 1_000_000,
             output_tokens: 1_000_000,
             ..Usage::default()
         };
 
-        let cost = estimate_cost("claude-opus-5-5", &usage).unwrap();
+        let cost = estimate_cost("claude-opus-5", &usage).unwrap();
 
         assert!((cost - 30.0).abs() < 1e-9);
     }

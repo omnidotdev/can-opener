@@ -231,7 +231,10 @@ pub fn provider_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{Credentials, Effort, ModelConfig, ProviderKind, Secret, Usage, provider_for};
+    use super::{
+        Credentials, Effort, ModelConfig, ProviderKind, SYNAPSE_BASE_URL, Secret, Usage,
+        provider_for,
+    };
 
     #[test]
     fn default_config_targets_anthropic_with_fallbacks() {
@@ -357,5 +360,18 @@ mod tests {
             .unwrap();
 
         assert!(err.to_string().contains("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn provider_for_synapse_requires_credentials() {
+        let config = ModelConfig {
+            provider: ProviderKind::Synapse,
+            base_url: SYNAPSE_BASE_URL.to_owned(),
+            ..ModelConfig::default()
+        };
+
+        let err = provider_for(&config, Credentials::None).err().unwrap();
+
+        assert!(err.to_string().contains("SYNAPSE_API_KEY"));
     }
 }
