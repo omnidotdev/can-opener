@@ -191,10 +191,15 @@ impl MessagesClient {
             }
 
             let text = read_capped(response).await;
+            let mut message = error_message(&text, status);
+
+            if let Some(hint) = provider_hint(self.kind, status.as_u16()) {
+                message = format!("{message}. {hint}");
+            }
 
             return Err(Error::Api {
                 status: status.as_u16(),
-                message: error_message(&text, status),
+                message,
             });
         }
     }
@@ -367,6 +372,22 @@ pub(super) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .ok()?;
 
     Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+}
+
+/// What to do next for a provider error the user can fix themselves
+///
+/// Synapse answers 402 when the workspace has no credits left or its plan has no managed
+/// credits, and 401 for a key it does not know
+pub(super) const fn provider_hint(kind: ProviderKind, status: u16) -> Option<&'static str> {
+    match (kind, status) {
+        (ProviderKind::Synapse, 402) => Some(
+            "Add credits or check your plan at https://synapse.omni.dev/dashboard/billing, or use a key that routes your own provider keys",
+        ),
+        (ProviderKind::Synapse, 401) => Some(
+            "Check SYNAPSE_API_KEY, or create a key at https://synapse.omni.dev/dashboard/keys",
+        ),
+        _ => None,
+    }
 }
 
 pub(super) fn error_message(body: &str, status: reqwest::StatusCode) -> String {
