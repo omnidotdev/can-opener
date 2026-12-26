@@ -1063,11 +1063,10 @@ fn scan_dir_blocking(path: &Path, limit: Option<u64>) -> Result<DirScan> {
                 scan.unsafe_entries += 1;
 
                 if scan.examples.len() < LISTED_UNSAFE {
+                    let full = entry.path();
                     scan.examples.push(
-                        entry
-                            .path()
-                            .strip_prefix(path)
-                            .unwrap_or(&entry.path())
+                        full.strip_prefix(path)
+                            .unwrap_or(&full)
                             .display()
                             .to_string(),
                     );
