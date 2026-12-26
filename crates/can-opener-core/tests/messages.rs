@@ -332,6 +332,46 @@ async fn bad_request_is_not_retried_and_carries_the_api_message() {
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
+async fn payment_error(provider: ProviderKind) -> Error {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(402).set_body_json(json!({
+            "type": "error",
+            "error": { "type": "insufficient_credits_error", "message": "insufficient credits" }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = MessagesClient::new(&config(&server, provider, false), api_key()).unwrap();
+    let err = client.send(&turn()).await.unwrap_err();
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    err
+}
+
+#[tokio::test]
+async fn synapse_out_of_credits_points_to_billing_and_is_not_retried() {
+    let err = payment_error(ProviderKind::Synapse).await;
+
+    assert!(
+        matches!(err, Error::Api { status: 402, ref message }
+            if message.starts_with("insufficient credits. ")
+                && message.contains("https://synapse.omni.dev/dashboard/billing")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn other_providers_get_no_synapse_hint() {
+    let err = payment_error(ProviderKind::Anthropic).await;
+
+    assert!(
+        matches!(err, Error::Api { status: 402, ref message } if message == "insufficient credits"),
+        "{err:?}"
+    );
+}
+
 #[tokio::test]
 async fn request_body_follows_the_messages_contract() {
     let (server, client) = serve("text").await;

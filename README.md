@@ -59,6 +59,16 @@ The name is required and must differ from the original's names. Run files go und
 
 Model flags: `--provider synapse|anthropic|openai-compatible` (default: `synapse` when `SYNAPSE_API_KEY` is set, otherwise `anthropic`), `--base-url <URL>` (defaults to the provider's address, required for `openai-compatible`; no username, password, or query string), `--model <ID>` (default `claude-opus-5-5`), `--no-fallbacks`. Credentials are read from the environment only: `SYNAPSE_API_KEY`, `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`), or `OPENAI_API_KEY`. Cost figures in the output are rough estimates.
 
+### Paying for models
+
+A rebuild makes many long model requests, and you pay for them through whichever provider you choose:
+
+- **Your own provider key** (`ANTHROPIC_API_KEY`): your provider bills you directly.
+- **[Synapse](https://synapse.omni.dev)** (`SYNAPSE_API_KEY`): create a key at [synapse.omni.dev/dashboard/keys](https://synapse.omni.dev/dashboard/keys). A key can route the provider keys you save in Synapse, or, with Synapse Pro or Team, draw from your workspace's prepaid Synapse credits, which you buy in advance; requests stop when the credits run out. Synapse Free caps request size below what a rebuild needs, so use Pro or Team for Can Opener.
+- **A local model server** (`--provider openai-compatible`): no per-request cost.
+
+`can status` shows a run's token use so far.
+
 ### Gates
 
 - Terms: every command except `terms` needs accepted terms. In a terminal the first run shows them and asks; elsewhere run `can terms --accept`.
