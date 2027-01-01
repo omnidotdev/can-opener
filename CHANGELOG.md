@@ -1,5 +1,15 @@
 # @omnidotdev/can-opener
 
+## 0.2.1
+
+### Patch Changes
+
+- [#32](https://github.com/omnidotdev/can-opener/pull/32) [`9d63c3c`](https://github.com/omnidotdev/can-opener/commit/9d63c3c8796ee2254c9b3047a9394a34cd047ed3) Thanks [@coopbri](https://github.com/coopbri)! - Piping output into a command that stops reading early, such as `can terms | head`, no longer crashes.
+
+- [#32](https://github.com/omnidotdev/can-opener/pull/32) [`9d63c3c`](https://github.com/omnidotdev/can-opener/commit/9d63c3c8796ee2254c9b3047a9394a34cd047ed3) Thanks [@coopbri](https://github.com/coopbri)! - The prebuilt Linux binary now runs on older distributions, including Ubuntu 20.04, Debian 10, and RHEL 8 or newer. Before, it needed a release as recent as Ubuntu 24.04.
+
+- [#32](https://github.com/omnidotdev/can-opener/pull/32) [`9d63c3c`](https://github.com/omnidotdev/can-opener/commit/9d63c3c8796ee2254c9b3047a9394a34cd047ed3) Thanks [@coopbri](https://github.com/coopbri)! - Can Opener's package listings now use its new tagline, "Open source anything".
+
 ## 0.2.0
 
 ### Minor Changes
