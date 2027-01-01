@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 /// Version of the embedded terms; a change requires accepting again
-pub const TERMS_VERSION: &str = "2026-12-draft";
+pub const TERMS_VERSION: &str = "2027-01-01";
 
 /// Embedded copy of the terms shown by the CLI
 pub const TERMS_TEXT: &str = include_str!("terms/TERMS.md");
@@ -183,8 +183,9 @@ mod tests {
 
     #[test]
     fn terms_text_is_embedded() {
-        assert!(TERMS_TEXT.contains("Can Opener Terms of Use (draft)"));
-        assert!(TERMS_TEXT.contains("https://omni.dev/legal"));
+        assert!(TERMS_TEXT.contains("Can Opener Terms of Use"));
+        assert!(TERMS_TEXT.contains(&format!("Version {TERMS_VERSION}")));
+        assert!(TERMS_TEXT.contains("https://omni.dev/legal/can-opener"));
     }
 
     #[test]

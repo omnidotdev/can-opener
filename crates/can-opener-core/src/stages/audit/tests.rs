@@ -370,7 +370,7 @@ fn the_report_has_every_section_and_the_disclaimer_verbatim() {
         "Not signed.",
         "5 of 6 behaviors match",
         "Not checked: 2",
-        "Terms version: 2026-12-draft, accepted 2026-12-01T00:00:00Z",
+        "Terms version: 2027-01-01, accepted 2026-12-01T00:00:00Z",
         "Attestation Standard",
         "Output license: Apache-2.0",
         "provider anthropic, model model-a, 2 turns, 30 input and 12 output tokens",
