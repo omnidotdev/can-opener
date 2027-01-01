@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "can-opener"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "assert_cmd",
  "async-trait",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "can-opener-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

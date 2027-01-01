@@ -1,5 +1,13 @@
 # @omnidotdev/can-opener
 
+## 0.3.0
+
+### Minor Changes
+
+- [#34](https://github.com/omnidotdev/can-opener/pull/34) [`626ae6c`](https://github.com/omnidotdev/can-opener/commit/626ae6ca6bc3ed01d1238e1ad5337ff52d072127) Thanks [@coopbri](https://github.com/coopbri)! - Web apps can be given without `https://`, as in `can open app.example.com --name gizmo`.
+
+- [#34](https://github.com/omnidotdev/can-opener/pull/34) [`626ae6c`](https://github.com/omnidotdev/can-opener/commit/626ae6ca6bc3ed01d1238e1ad5337ff52d072127) Thanks [@coopbri](https://github.com/coopbri)! - Sites that block automated tools can now be rebuilt too: `can open` makes a folder for your own screenshots and notes, and running the same command again rebuilds from them. No model request is made until the folder has something in it.
+
 ## 0.2.1
 
 ### Patch Changes
