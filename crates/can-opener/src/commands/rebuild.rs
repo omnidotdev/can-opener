@@ -187,7 +187,7 @@ async fn web_target(
     std::fs::create_dir_all(&folder)?;
 
     if !has_material(&folder)? {
-        return Err(CliError::failed(format!(
+        return Err(CliError::paused(format!(
             "{host} blocks automated tools, or its robots.txt could not be read, so Can Opener \
              works from what you collect instead. Nothing was spent.\n\n\
              1. Use {host} yourself and save what you see to {}:\n   \

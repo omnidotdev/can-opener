@@ -26,7 +26,7 @@ pub enum Command {
     /// Continue the latest (or a given) run from its next stage
     Resume(ResumeArgs),
     /// Show the stages, stack, parity, audit result, and sign-off of a run
-    Status(RunRef),
+    Status(StatusArgs),
     /// Look up a target's license and open alternatives only
     Scout(ScoutArgs),
     /// Write the clean spec only (a rebuild that stops after filter)
@@ -40,6 +40,10 @@ pub enum Command {
     SignOff(SignOffArgs),
     /// Show the items the filter stage left for review and approve them
     Review(ReviewArgs),
+    /// Check that everything a rebuild needs is set up
+    Doctor,
+    /// Print instructions for a coding agent, ready to save as a skill or agent file
+    Guide,
     /// Show the terms of use, or accept them
     Terms {
         /// Show the terms and record that you accept them
@@ -52,6 +56,15 @@ pub enum Command {
 pub struct RunRef {
     /// Run id (default: the latest run)
     pub run_id: Option<String>,
+}
+
+#[derive(Args)]
+pub struct StatusArgs {
+    /// Run id (default: the latest run)
+    pub run_id: Option<String>,
+    /// Print the status as JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args)]
