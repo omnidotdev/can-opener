@@ -16,6 +16,7 @@
 | All | [GitHub Releases](https://github.com/omnidotdev/can-opener/releases) | Download from releases page |
 | All | [crates.io](https://crates.io/crates/can-opener) | `cargo install can-opener` |
 | macOS / Linux | [Homebrew](https://github.com/omnidotdev/homebrew-tap/blob/master/Formula/can-opener.rb) | `brew install omnidotdev/tap/can-opener` |
+| Arch Linux | [AUR](https://aur.archlinux.org/packages/omnidotdev-can-opener) | `paru -S omnidotdev-can-opener` (or `omnidotdev-can-opener-bin` for the prebuilt binary) |
 
 ### Build from source
 
