@@ -7,7 +7,7 @@
 
 </div>
 
-**Can Opener** is a command-line tool that rebuilds a tool you use (a source repo or a logged-out web app) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
+**Can Opener** is a command-line tool that rebuilds a tool you use (a source repo, a logged-out web app, or any software you can describe with screenshots and notes) as an independent open source reimplementation under the license you choose, through a clean-room process that ends in a provenance report you can check.
 
 ## Installation
 
@@ -31,7 +31,7 @@ cargo build --release
 
 ## Usage
 
-Can Opener rebuilds a tool (a source repo or a logged-out web app) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed. The installed command is `can`.
+Can Opener rebuilds a tool (a source repo, a logged-out web app, or a folder of material about any other software) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed. The installed command is `can`.
 
 Before the first run, read and accept the terms (`can terms`, then `can terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`).
 
@@ -41,7 +41,12 @@ export SYNAPSE_API_KEY=...          # an Omni Synapse key, or: ANTHROPIC_API_KEY
 
 can open https://github.com/acme/widget --name gizmo
 can open https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
+can open ./acme-draw-material --original-name "Acme Draw" --name gizmo
 ```
+
+### Any other software
+
+For a desktop app, a mobile app, or anything else without a repo or a public web version, make a folder of what shows how it works: screenshots (PNG, JPEG, GIF or WebP, up to 3 MB each), help pages and release notes as text, your own notes on how each feature behaves, and sample exports. Pass the folder as the target with `--original-name`, which is kept out of the rebuild. The rebuild can only be as complete as the material. Text inside images cannot be checked for copying automatically, so a run with images always stops for you to review the spec. PDFs and videos are not read.
 
 | Command | What it does |
 | --- | --- |
@@ -73,7 +78,7 @@ A rebuild makes many long model requests, and you pay for them through whichever
 
 - Terms: every command except `terms` needs accepted terms. In a terminal the first run shows them and asks; elsewhere run `can terms --accept`.
 - Attestations: before Study you confirm the standard attestation by typing `yes`. A resumed run asks again for any attestation missing from its record, and a run whose Scout report is missing or unreadable stops, because the target's license is then unknown. For a target with no detected license, the Scout alternatives are shown before the attestation. Without a terminal, pass `--attest` (the text is printed first). Open source targets also need `--attest-open-source`, after Scout shows the existing project, forks, and alternatives.
-- Review: when Filter leaves items in `REVIEW.md`, a terminal run shows them and asks for your name. Without a terminal the run stops with exit code 4; run `can review <run>`, then `can resume <run>`. `--yes-review` skips this only for targets whose license was detected as closed, never for open source, unknown-license, or web targets.
+- Review: when Filter leaves items in `REVIEW.md`, a terminal run shows them and asks for your name. Without a terminal the run stops with exit code 4; run `can review <run>`, then `can resume <run>`. `--yes-review` skips this only for targets whose license was detected as closed, never for open source, unknown-license, web, or folder targets.
 - Sign-off: after the audit passes you type your name (or pass `--sign-off <NAME>`). Without a name the run stops with exit code 4; run `can sign-off <run> --name <NAME>`, then `can resume <run>`.
 - `--yes` accepts the defaults for the license, toggle (all three on), and stack pickers. It never skips the terms, the attestations, the review, or the sign-off.
 

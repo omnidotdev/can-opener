@@ -189,7 +189,7 @@ pub async fn run(run: &Run, config: &ScoutConfig) -> Result<ScoutReport> {
     let mut warnings = Vec::new();
 
     let license = match target {
-        Target::Repo { location } => {
+        Target::Repo { location } | Target::Folder { location, .. } => {
             let source = run.dir(Stage::Study)?.join(SOURCE_DIR);
             fetch_source(location, &source, config).await?;
             detect_license(&source)
@@ -208,7 +208,7 @@ pub async fn run(run: &Run, config: &ScoutConfig) -> Result<ScoutReport> {
             warnings.append(&mut page_warnings);
             page
         }
-        Target::Repo { .. } => None,
+        Target::Repo { .. } | Target::Folder { .. } => None,
     };
 
     let alternatives = alternatives::rank(&entries, &target.display_name(), page.as_ref());
@@ -222,7 +222,7 @@ pub async fn run(run: &Run, config: &ScoutConfig) -> Result<ScoutReport> {
             }
             None => Vec::new(),
         },
-        Target::Web { .. } => Vec::new(),
+        Target::Web { .. } | Target::Folder { .. } => Vec::new(),
     };
 
     let report = ScoutReport {

@@ -1,6 +1,7 @@
 //! Rebuild target parsing
 
-/// What Can Opener rebuilds: a git repository or a live web app
+/// What Can Opener rebuilds: a git repository, a live web app, or any software described by a
+/// folder of material
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Target {
@@ -13,6 +14,14 @@ pub enum Target {
     Web {
         /// Entry URL of the app
         url: String,
+    },
+    /// A folder of material the user collected about any software (screenshots, help pages,
+    /// notes, exports)
+    Folder {
+        /// Canonical local path
+        location: String,
+        /// Name of the original software, which the rebuild must never carry
+        name: String,
     },
 }
 
@@ -51,7 +60,51 @@ impl Target {
         match self {
             Self::Repo { location } => repo_name(location),
             Self::Web { url } => web_name(url),
+            Self::Folder { name, .. } => name.clone(),
         }
+    }
+
+    /// Set the original's name on a folder target
+    ///
+    /// A folder name says nothing reliable about the software, and the name drives the checks
+    /// that keep the original's brand out of the rebuild, so a folder target needs it from the
+    /// user. Other targets carry their own name and refuse one
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidTarget`] when a folder target gets no usable name, or
+    /// another kind of target gets one
+    pub fn with_original_name(self, original: Option<&str>) -> crate::Result<Self> {
+        let original = original.map(str::trim).filter(|name| !name.is_empty());
+
+        match (self, original) {
+            (Self::Folder { location, .. }, Some(name)) => {
+                let length = name.chars().filter(|c| c.is_alphanumeric()).count();
+
+                if !(2..=100).contains(&length) || name.chars().any(char::is_control) {
+                    return Err(invalid(
+                        "the original's name must have 2 to 100 letters or digits",
+                    ));
+                }
+
+                Ok(Self::Folder {
+                    location,
+                    name: name.to_owned(),
+                })
+            }
+            (Self::Folder { .. }, None) => Err(invalid(
+                "a folder of material needs --original-name <NAME>, the name of the software it \
+                 describes (to rebuild from source instead, point at a git repository)",
+            )),
+            (_, Some(_)) => Err(invalid("--original-name is only for a folder of material")),
+            (target, None) => Ok(target),
+        }
+    }
+
+    /// Whether the original's material is a local tree copied to `study/source`
+    #[must_use]
+    pub const fn has_source_tree(&self) -> bool {
+        matches!(self, Self::Repo { .. } | Self::Folder { .. })
     }
 }
 
@@ -205,20 +258,27 @@ fn parse_local(input: &str) -> crate::Result<Target> {
     if !path.is_dir() {
         return Err(invalid(format!("{}: not a directory", redact_raw(input))));
     }
-    if !path.join(".git").exists() {
-        return Err(invalid(format!(
-            "{}: directory is not a git repository",
-            redact_raw(input)
-        )));
-    }
-
     let canonical = path.canonicalize()?;
     let location = canonical
         .into_os_string()
         .into_string()
         .map_err(|_| invalid(format!("{}: path is not valid UTF-8", redact_raw(input))))?;
 
-    Ok(Target::Repo { location })
+    if path.join(".git").exists() {
+        return Ok(Target::Repo { location });
+    }
+
+    let name = canonical_name(&location);
+
+    Ok(Target::Folder { location, name })
+}
+
+/// Last part of a local path, a placeholder until [`Target::with_original_name`] sets the real one
+fn canonical_name(location: &str) -> String {
+    std::path::Path::new(location)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Input safe to show in an error: a URL with a scheme shows only `<scheme>://`, and anything
@@ -530,10 +590,28 @@ mod tests {
     }
 
     #[test]
-    fn local_dir_without_git_is_invalid() {
+    fn local_dir_without_git_is_a_folder_that_needs_the_original_name() {
         let dir = tempfile::tempdir().unwrap();
+        let target = Target::parse(dir.path().to_str().unwrap()).unwrap();
 
-        assert_invalid(dir.path().to_str().unwrap());
+        assert!(matches!(target, Target::Folder { .. }));
+        assert!(target.has_source_tree());
+
+        for missing in [None, Some(""), Some("  "), Some("-"), Some("a\nb")] {
+            assert!(target.clone().with_original_name(missing).is_err());
+        }
+
+        let named = target.with_original_name(Some(" Acme Draw ")).unwrap();
+
+        assert_eq!(named.display_name(), "Acme Draw");
+    }
+
+    #[test]
+    fn only_a_folder_takes_an_original_name() {
+        let target = web("https://app.example.com/");
+
+        assert!(target.clone().with_original_name(Some("Acme")).is_err());
+        assert_eq!(target.clone().with_original_name(None).unwrap(), target);
     }
 
     #[test]

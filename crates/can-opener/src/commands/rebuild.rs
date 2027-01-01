@@ -66,7 +66,8 @@ pub async fn resume(ctx: &Ctx, args: ResumeArgs) -> CliResult<()> {
 
 /// Check the choices, then create the run folder
 fn create_run(ctx: &Ctx, setup: &SetupArgs, yes: bool) -> CliResult<Run> {
-    let target = Target::parse(&setup.target)?;
+    let target =
+        Target::parse(&setup.target)?.with_original_name(setup.original_name.as_deref())?;
     let name = clean_name(&setup.name)?;
     let acceptance = terms::require()?;
     let ask = ctx.interactive && !yes;

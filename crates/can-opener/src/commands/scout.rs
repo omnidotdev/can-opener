@@ -25,8 +25,8 @@ pub fn config() -> ScoutConfig {
 }
 
 /// Look up license and alternatives in a scratch run that is deleted afterwards
-pub async fn run(target: &str) -> CliResult<()> {
-    let target = Target::parse(target)?;
+pub async fn run(target: &str, original_name: Option<&str>) -> CliResult<()> {
+    let target = Target::parse(target)?.with_original_name(original_name)?;
     let acceptance = terms::require()?;
     let options = RunOptions {
         new_name: "scout-only".to_owned(),
