@@ -219,8 +219,8 @@ fn finish(
 /// # Errors
 ///
 /// Returns [`Error::Config`] when Chromium or Chrome is missing, [`Error::Stage`] when the target
-/// is not a web app, the raw spec has no features, or more than three sections are empty, and
-/// any provider or I/O error
+/// is not a web app, robots.txt closes the start page, the raw spec has no features, or more than
+/// three sections are empty, and any provider or I/O error
 pub async fn run_web(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutcome> {
     run.require_attested()?;
 
@@ -230,6 +230,9 @@ pub async fn run_web(run: &mut Run, provider: &dyn Provider) -> Result<StudyOutc
 
     let assets = run.dir(Stage::Study)?.join(ASSETS_DIR);
     let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
+
+    require_open_to_robots(&robots, &start).await?;
+
     let session =
         browser::ChromiumSession::launch(std::sync::Arc::new(guard), robots.clone(), assets)
             .await?;
@@ -284,6 +287,45 @@ fn web_target(run: &Run) -> Result<(url::Url, web_tools::NavGuard)> {
     Ok((start, guard))
 }
 
+/// Whether robots.txt closes `url` to automated tools, or cannot be read
+///
+/// Costs no model request. A host the navigation rules refuse is not contacted and answers
+/// `false`, so Study reports the real reason
+///
+/// # Errors
+///
+/// Returns [`Error::Http`] when the HTTP client cannot be built
+pub async fn closed_to_robots(url: &str) -> Result<bool> {
+    let Ok(start) = url::Url::parse(url) else {
+        return Ok(false);
+    };
+    let Some(guard) = web_tools::NavGuard::new(&start) else {
+        return Ok(false);
+    };
+
+    if guard.check_host(&start).await.is_err() {
+        return Ok(false);
+    }
+
+    let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
+
+    Ok(!robots.allows(&start).await)
+}
+
+/// Refuse a site whose robots.txt closes the start page, before any model request is paid for
+async fn require_open_to_robots(robots: &web_robots::RobotsCache, start: &url::Url) -> Result<()> {
+    if robots.allows(start).await {
+        return Ok(());
+    }
+
+    Err(stage_error(format!(
+        "{} closes this page to automated tools in robots.txt, or its robots.txt could not be read, \
+         so it cannot be studied from its URL. Nothing was sent to a model. Put screenshots, help pages, and your own notes in a \
+         folder and run `can open ./folder --original-name <NAME> --name <NAME>` instead",
+        start.host_str().unwrap_or("The site")
+    )))
+}
+
 async fn study_web(
     run: &mut Run,
     provider: &dyn Provider,
@@ -291,6 +333,7 @@ async fn study_web(
     start: &url::Url,
     robots: web_robots::RobotsCache,
 ) -> Result<StudyOutcome> {
+    require_open_to_robots(&robots, start).await?;
     run.invalidate_from(Stage::Study)?;
 
     let study = run.dir(Stage::Study)?;
@@ -672,6 +715,36 @@ mod tests {
         ]);
 
         script
+    }
+
+    #[tokio::test]
+    async fn a_site_closed_to_robots_stops_before_any_model_request() {
+        let server = MockServer::start().await;
+
+        Mock::given(path("/robots.txt"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let base = server.uri();
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = web_run(dir.path(), &base);
+        let session = web_session(&base);
+        // An empty script fails on the first model request with a different error
+        let provider = ScriptedProvider::new(Vec::new());
+        let start = url::Url::parse(&base).unwrap();
+        let err = run_web_with(&mut run, &provider, session.clone(), &start)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, Error::Stage { stage: "study", ref reason } if reason.contains("robots.txt")),
+            "{err}"
+        );
+        assert_eq!(session.loads().len(), 0);
+        assert_eq!(session.closed(), 1);
     }
 
     #[tokio::test]

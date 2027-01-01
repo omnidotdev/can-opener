@@ -59,8 +59,8 @@ pub struct ScoutArgs {
     /// Repository (URL or local path), web app URL, or a folder of material (screenshots, help
     /// pages, notes) about any software
     pub target: String,
-    /// Name of the original software (required for a folder of material); it is kept out of the
-    /// rebuild
+    /// Name of the original software (required for a folder of material, optional for a web app);
+    /// it is kept out of the rebuild
     #[arg(long)]
     pub original_name: Option<String>,
 }
@@ -106,8 +106,8 @@ pub struct SetupArgs {
     /// Repository (URL or local path), web app URL, or a folder of material (screenshots, help
     /// pages, notes) about any software
     pub target: String,
-    /// Name of the original software (required for a folder of material); it is kept out of the
-    /// rebuild
+    /// Name of the original software (required for a folder of material, optional for a web app);
+    /// it is kept out of the rebuild
     #[arg(long)]
     pub original_name: Option<String>,
     /// Name of the rebuild (required; it must differ from the original's names)

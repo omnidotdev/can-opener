@@ -18,6 +18,8 @@
 | macOS / Linux | [Homebrew](https://github.com/omnidotdev/homebrew-tap/blob/master/Formula/can-opener.rb) | `brew install omnidotdev/tap/can-opener` |
 | Arch Linux | [AUR](https://aur.archlinux.org/packages/omnidotdev-can-opener) | `paru -S omnidotdev-can-opener` (or `omnidotdev-can-opener-bin` for the prebuilt binary) |
 
+On macOS, install with Homebrew or Cargo. The binaries are not signed with Apple, so macOS blocks one downloaded from the releases page in a browser.
+
 ### Build from source
 
 Building from source requires Rust 1.88+ and a C compiler (for `aws-lc-sys`).
@@ -40,9 +42,11 @@ can terms --accept
 export SYNAPSE_API_KEY=...          # an Omni Synapse key, or: ANTHROPIC_API_KEY
 
 can open https://github.com/acme/widget --name gizmo
-can open https://app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
+can open app.example.com --name gizmo --license MIT --stack rust --toggle no-telemetry,self-host
 can open ./acme-draw-material --original-name "Acme Draw" --name gizmo
 ```
+
+`https://` is optional for a web app. Some sites close themselves to automated tools. For those, the same command makes a `<domain>-material` folder and tells you what to put in it (your own screenshots and notes); run the command again and it rebuilds from that. For apps that are mostly behind a login, use a folder of material as below.
 
 ### Any other software
 

@@ -204,7 +204,10 @@ fn forge_repo(url: &url::Url, host: &str) -> crate::Result<Target> {
     })
 }
 
-/// Classify input without a scheme: a bare forge path, a local checkout, or a mistyped URL
+/// Classify input without a scheme: a bare forge path, a local folder, or a bare web address
+///
+/// An existing path wins over a web address. A bare domain is only taken as one when it ends in a
+/// real public suffix, so a mistyped file name (`config.json`) is still an error
 fn parse_schemeless(input: &str) -> crate::Result<Target> {
     let head = input.split('/').next().unwrap_or(input);
     let (has_userinfo, host_port) = head
@@ -232,6 +235,14 @@ fn parse_schemeless(input: &str) -> crate::Result<Target> {
                 redact_raw(input)
             )));
         }
+        if is_literal_local(&host) {
+            return parse_url(&format!("http://{input}"));
+        }
+
+        if has_known_suffix(&host) {
+            return parse_url(&format!("https://{input}"));
+        }
+
         return Err(invalid(format!(
             "{input}: not a URL or existing directory (did you mean https://{input}?)"
         )));
@@ -241,6 +252,11 @@ fn parse_schemeless(input: &str) -> crate::Result<Target> {
         "{}: not a URL, git remote, or existing directory",
         redact_raw(input)
     )))
+}
+
+/// Whether `host` ends in a suffix on the Public Suffix List and has a label before it
+fn has_known_suffix(host: &str) -> bool {
+    psl::domain(host.as_bytes()).is_some_and(|domain| domain.suffix().is_known())
 }
 
 /// Whether `host` looks like a domain name (`app.example.com`) or `localhost`
@@ -729,11 +745,45 @@ mod tests {
     }
 
     #[test]
-    fn bare_domain_suggests_https() {
-        let message = invalid_message("app.example.com/login");
+    fn bare_domains_are_web_apps_over_https() {
+        for input in [
+            "x.com",
+            "www.example.com/home",
+            "app.example.co.uk/login?a=1",
+        ] {
+            assert_eq!(
+                Target::parse(input).unwrap(),
+                web(&format!("https://{input}")),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            Target::parse("git.example.com/acme/widget.git").unwrap(),
+            repo("https://git.example.com/acme/widget.git")
+        );
+    }
+
+    #[test]
+    fn bare_local_addresses_are_web_apps_over_http() {
+        for input in ["localhost:3000", "127.0.0.1:8080/app"] {
+            assert_eq!(
+                Target::parse(input).unwrap(),
+                web(&format!("http://{input}")),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mistyped_file_names_are_not_taken_as_domains() {
+        for input in ["config.json", "notes.txt", "com"] {
+            assert_invalid(input);
+        }
+
+        let message = invalid_message("wiki.corp.internal/start");
 
         assert!(
-            message.contains("https://app.example.com/login"),
+            message.contains("https://wiki.corp.internal/start"),
             "{message}"
         );
     }
@@ -747,7 +797,6 @@ mod tests {
     #[test]
     fn missing_local_path_is_invalid() {
         assert_invalid("/definitely/not/a/real/path/widget");
-        assert_invalid("app.example.com");
     }
 
     #[test]

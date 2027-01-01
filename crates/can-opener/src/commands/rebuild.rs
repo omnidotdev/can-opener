@@ -4,7 +4,8 @@ use can_opener_core::audit::leak::{self, ForbiddenNames};
 use can_opener_core::license;
 use can_opener_core::run::{Run, RunOptions, RunState, Stage, Toggle};
 use can_opener_core::stages::stacks::StackChoice;
-use can_opener_core::target::Target;
+use can_opener_core::stages::study;
+use can_opener_core::target::{Target, is_literal_local, registrable_domain};
 use can_opener_core::terms;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -27,12 +28,15 @@ const ALL_TOGGLES: [(Toggle, &str); 3] = [
     ),
 ];
 
+/// Shortest site name taken as the original's name without asking (`x` in `x.com` says too little)
+const SITE_NAME_MIN: usize = 4;
+
 /// Shortest forbidden name that is also matched inside a longer joined name
 const SUBSTRING_MIN: usize = 5;
 
 pub async fn rebuild(ctx: &Ctx, args: RebuildArgs) -> CliResult<()> {
     let stack_given = args.setup.stack.is_some();
-    let mut run = create_run(ctx, &args.setup, args.gates.yes)?;
+    let mut run = create_run(ctx, &args.setup, args.gates.yes).await?;
     let gates = Gates::new(
         &args.gates,
         args.finish.sign_off,
@@ -45,7 +49,7 @@ pub async fn rebuild(ctx: &Ctx, args: RebuildArgs) -> CliResult<()> {
 
 pub async fn spec(ctx: &Ctx, args: SpecArgs) -> CliResult<()> {
     let stack_given = args.setup.stack.is_some();
-    let mut run = create_run(ctx, &args.setup, args.gates.yes)?;
+    let mut run = create_run(ctx, &args.setup, args.gates.yes).await?;
     let gates = Gates::new(&args.gates, None, Some(Stage::Filter), stack_given);
 
     pipeline::drive(ctx, &mut run, &gates).await
@@ -65,11 +69,17 @@ pub async fn resume(ctx: &Ctx, args: ResumeArgs) -> CliResult<()> {
 }
 
 /// Check the choices, then create the run folder
-fn create_run(ctx: &Ctx, setup: &SetupArgs, yes: bool) -> CliResult<Run> {
-    let target =
-        Target::parse(&setup.target)?.with_original_name(setup.original_name.as_deref())?;
+async fn create_run(ctx: &Ctx, setup: &SetupArgs, yes: bool) -> CliResult<Run> {
+    let parsed = Target::parse(&setup.target)?;
     let name = clean_name(&setup.name)?;
     let acceptance = terms::require()?;
+    let (target, extra_forbidden_names) = match parsed {
+        Target::Web { url } => web_target(ctx, setup, &name, url).await?,
+        other => (
+            other.with_original_name(setup.original_name.as_deref())?,
+            Vec::new(),
+        ),
+    };
     let ask = ctx.interactive && !yes;
 
     let mut options = RunOptions {
@@ -82,7 +92,7 @@ fn create_run(ctx: &Ctx, setup: &SetupArgs, yes: bool) -> CliResult<Run> {
         toggles: choose_toggles(setup, ask)?,
         sample_export: setup.sample_export.clone(),
         model: model::config(&setup.model)?,
-        extra_forbidden_names: Vec::new(),
+        extra_forbidden_names,
         canaries: Vec::new(),
         allowed_names: Vec::new(),
         allow_partial_leak_corpus: false,
@@ -119,6 +129,113 @@ fn create_run(ctx: &Ctx, setup: &SetupArgs, yes: bool) -> CliResult<Run> {
     say!("Run {} in {}", run.state.id, run.root.display());
 
     Ok(run)
+}
+
+/// The target for a web address, and the names it adds to the forbidden ones
+///
+/// A site that closes itself to automated tools is rebuilt from material the user collects, kept
+/// in `<domain>-material`. The first run creates that folder and explains what to put in it, and
+/// the same command then picks it up
+async fn web_target(
+    ctx: &Ctx,
+    setup: &SetupArgs,
+    new_name: &str,
+    url: String,
+) -> CliResult<(Target, Vec<String>)> {
+    let given = setup
+        .original_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+
+    if !study::closed_to_robots(&url).await? {
+        return Ok((
+            Target::Web { url },
+            given.map(str::to_owned).into_iter().collect(),
+        ));
+    }
+
+    let host = url::Url::parse(&url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(registrable_domain))
+        .ok_or_else(|| CliError::failed("The web address has no host."))?;
+    let site = Target::Web { url }.display_name();
+    let original = match given {
+        Some(name) => name.to_owned(),
+        None if site.chars().count() >= SITE_NAME_MIN => site,
+        None if ctx.interactive => ui::ask(&format!("Name of the original behind {host}"), false)?,
+        None => {
+            return Err(CliError::failed(format!(
+                "Name the original behind {host}: add --original-name \"<NAME>\"."
+            )));
+        }
+    };
+
+    // Before the user collects anything under a name that will be refused
+    let forbidden = ForbiddenNames {
+        hard: vec![original.clone(), host.clone()],
+        flag: Vec::new(),
+    };
+
+    reject_clash(new_name, &forbidden)?;
+
+    // IPv6 hosts carry characters that are not allowed in file names everywhere
+    let folder = ctx
+        .out
+        .join(format!("{}-material", host.replace([':', '[', ']'], "_")));
+
+    std::fs::create_dir_all(&folder)?;
+
+    if !has_material(&folder)? {
+        return Err(CliError::failed(format!(
+            "{host} blocks automated tools, or its robots.txt could not be read, so Can Opener \
+             works from what you collect instead. Nothing was spent.\n\n\
+             1. Use {host} yourself and save what you see to {}:\n   \
+             - screenshots of each screen (PNG, JPEG, GIF or WebP, up to 3 MB each)\n   \
+             - notes on what each button and page does, as .md or .txt\n   \
+             - public help pages, saved as text\n\
+             2. Run the same command again{}.",
+            folder.display(),
+            if given.is_none() {
+                format!(" (add --original-name \"{original}\" to skip the question)")
+            } else {
+                String::new()
+            },
+        )));
+    }
+
+    say!(
+        "{host} blocks automated tools, so this run uses {}.",
+        folder.display()
+    );
+
+    let location = folder
+        .canonicalize()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| CliError::failed("The material folder path is not valid UTF-8."))?;
+    let target = Target::Folder {
+        location,
+        name: String::new(),
+    }
+    .with_original_name(Some(&original))?;
+
+    // A local address is no brand, and rebuilds mention it all the time
+    let brand = Some(host)
+        .filter(|host| !is_literal_local(host) && host.parse::<std::net::IpAddr>().is_err());
+
+    Ok((target, brand.into_iter().collect()))
+}
+
+/// Whether `folder` holds anything besides hidden files such as `.DS_Store`
+fn has_material(folder: &std::path::Path) -> CliResult<bool> {
+    for entry in std::fs::read_dir(folder)? {
+        if !entry?.file_name().to_string_lossy().starts_with('.') {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
 fn clean_name(raw: &str) -> CliResult<String> {
@@ -197,9 +314,11 @@ fn choose_toggles(setup: &SetupArgs, ask: bool) -> CliResult<Vec<Toggle>> {
 
 /// Fail when `name` is, or contains, a name the original is known by
 pub fn check_name(run: &Run, name: &str) -> CliResult<()> {
-    let forbidden = leak::forbidden_names(run)?;
+    reject_clash(name, &leak::forbidden_names(run)?)
+}
 
-    clash(name, &forbidden).map_or(Ok(()), |found| {
+fn reject_clash(name: &str, forbidden: &ForbiddenNames) -> CliResult<()> {
+    clash(name, forbidden).map_or(Ok(()), |found| {
         Err(CliError::failed(format!(
             "The name {name} is too close to the original's name ({found}). Choose a different name."
         )))
