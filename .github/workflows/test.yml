@@ -38,3 +38,24 @@ jobs:
       - name: Run on an older distribution
         if: startsWith(matrix.target, 'x86_64')
         run: docker run --rm -v "$PWD/target/${{ matrix.target }}/release/can:/can:ro" debian:10-slim /can --version
+
+  # Tests marked `#[ignore]`: they start real containers and a real browser
+  real-tools:
+    name: Real ${{ matrix.name }} 🔌
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Docker, flag: CAN_OPENER_DOCKER_TESTS, filter: "sandbox::" }
+          - { name: Chromium, flag: CAN_OPENER_BROWSER_TESTS, filter: "browser::" }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        env:
+          CHROME: /usr/bin/google-chrome
+        run: |
+          export ${{ matrix.flag }}=1
+          cargo test -p can-opener-core --lib -- --ignored --test-threads=2 ${{ matrix.filter }}
