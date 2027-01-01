@@ -122,7 +122,7 @@ jobs:
           mkdir -p Formula
           cat > Formula/can-opener.rb <<'FORMULAEOF'
           class CanOpener < Formula
-            desc "Rebuild the tools you use as software you own"
+            desc "Turn closed source into open source"
             homepage "https://canopener.omni.dev"
             version "${VERSION}"
             license "Apache-2.0"
@@ -167,6 +167,21 @@ jobs:
             git commit -m "chore: update can-opener to v${VERSION}"
             git push
           fi
+
+  # Separate job so a rejected AUR push never blocks the crates.io publish
+  aur:
+    name: Publish to AUR 🐧
+    needs: [release, publish]
+    if: needs.release.outputs.published == 'true' || needs.release.outputs.version-commit == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ github.event.repository && !github.event.repository.private && 'ubuntu-latest' || 'omni-private' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get version from Cargo.toml
+        id: version
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
       - name: Publish to AUR
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

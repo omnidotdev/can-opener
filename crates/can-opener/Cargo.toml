@@ -1,6 +1,6 @@
 [package]
 name = "can-opener"
-description = "Rebuild the tools you use as software you own"
+description = "Turn closed source into open source"
 keywords = ["cli", "open-source", "foss", "licensing", "compliance"]
 categories = ["command-line-utilities", "development-tools"]
 readme = "../../README.md"
