@@ -9,20 +9,20 @@ use crate::ui;
 
 /// Show the terms, or show and accept them
 pub fn run(_ctx: &Ctx, accept: bool) -> CliResult<()> {
-    println!("{TERMS_TEXT}");
+    say!("{TERMS_TEXT}");
 
     if accept {
         let acceptance = terms::accept()?;
 
-        println!("\nTerms version {} accepted.", acceptance.version);
+        say!("\nTerms version {} accepted.", acceptance.version);
         return Ok(());
     }
 
     match terms::accepted()? {
         Some(acceptance) if acceptance.version == TERMS_VERSION => {
-            println!("\nYou accepted these terms on {}.", acceptance.accepted_at);
+            say!("\nYou accepted these terms on {}.", acceptance.accepted_at);
         }
-        _ => println!("\nNot accepted yet. Run `can terms --accept` to accept."),
+        _ => say!("\nNot accepted yet. Run `can terms --accept` to accept."),
     }
 
     Ok(())
@@ -33,7 +33,7 @@ pub fn ensure_accepted(ctx: &Ctx) -> CliResult<()> {
     match terms::require() {
         Ok(_) => Ok(()),
         Err(CoreError::TermsNotAccepted) if ctx.interactive => {
-            println!("{TERMS_TEXT}\n");
+            say!("{TERMS_TEXT}\n");
 
             if ui::confirm_word("Do you accept these terms?", "accept")? {
                 terms::accept()?;

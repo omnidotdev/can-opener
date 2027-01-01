@@ -123,10 +123,10 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
             result,
         )?;
 
-        println!("  {} features found", outcome.features);
+        say!("  {} features found", outcome.features);
 
         for warning in &outcome.warnings {
-            println!("  note: {warning}");
+            say!("  note: {warning}");
         }
 
         record(run, &mut usage, Stage::Study, &outcome.usage);
@@ -150,15 +150,13 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
             result,
         )?;
 
-        println!("  {} features in the clean spec", outcome.features);
+        say!("  {} features in the clean spec", outcome.features);
         record(run, &mut usage, Stage::Filter, &outcome.usage);
     }
 
     if gates.stops_after(Stage::Filter) {
         if filter::needs_review(run)? && !build::is_review_approved(run)? {
-            println!(
-                "  The spec has items for review. Run `can review {id}`, then `can resume {id}`."
-            );
+            say!("  The spec has items for review. Run `can review {id}`, then `can resume {id}`.");
         }
 
         stopped(run, Stage::Filter);
@@ -185,7 +183,7 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
         )?;
         let tests = if outcome.tests_passed { "pass" } else { "fail" };
 
-        println!("  {} files, tests {tests}", outcome.files);
+        say!("  {} files, tests {tests}", outcome.files);
         record(run, &mut usage, Stage::Build, &outcome.usage);
     }
 
@@ -211,7 +209,7 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
             result,
         )?;
 
-        println!("  {}", outcome.headline.text);
+        say!("  {}", outcome.headline.text);
         record(run, &mut usage, Stage::Verify, &outcome.usage);
     }
 
@@ -236,7 +234,7 @@ fn need(provider: Option<&dyn Provider>) -> CliResult<&dyn Provider> {
 }
 
 fn record(run: &Run, usage: &mut UsageLog, stage: Stage, used: &can_opener_core::model::Usage) {
-    println!(
+    say!(
         "  {}",
         ui::describe_usage(&run.state.options.model.model, used)
     );
@@ -256,7 +254,7 @@ fn settle<T>(
 ) -> CliResult<T> {
     if result.is_err() && *used != can_opener_core::model::Usage::default() {
         usage.add(stage, used);
-        println!(
+        say!(
             "  {} (stage failed)",
             ui::describe_usage(&run.state.options.model.model, used)
         );
@@ -284,7 +282,7 @@ async fn check_prereqs(run: &Run, gates: &Gates) -> CliResult<()> {
 }
 
 fn stopped(run: &Run, stage: Stage) {
-    println!(
+    say!(
         "Stopped after {}. Continue with `can resume {}`.",
         stage.name(),
         run.state.id
@@ -337,7 +335,7 @@ fn attest(
         };
 
         if kind == AttestationKind::OpenSourceTarget {
-            println!("\nThis target is already open source.");
+            say!("\nThis target is already open source.");
 
             if !scout_shown {
                 show::print_scout(report);
@@ -345,7 +343,7 @@ fn attest(
         } else if report.license.kind == LicenseKind::ProprietaryOrUnknown {
             // The license could not be confirmed as closed, so show what else exists first
             if report.license.id.is_none() {
-                println!("\nThe license of this target is unknown.");
+                say!("\nThe license of this target is unknown.");
             }
 
             if !scout_shown {
@@ -353,7 +351,7 @@ fn attest(
             }
         }
 
-        println!("\n{}\n", kind.text());
+        say!("\n{}\n", kind.text());
 
         let confirmed = if flag {
             true
@@ -427,7 +425,7 @@ fn review_gate(ctx: &Ctx, run: &Run, gates: &Gates) -> CliResult<()> {
     if gates.yes_review {
         check_yes_review(run, gates)?;
         build::approve_review(run, "--yes-review (no human review)")?;
-        println!("Review skipped with --yes-review.");
+        say!("Review skipped with --yes-review.");
 
         return Ok(());
     }
@@ -438,8 +436,8 @@ fn review_gate(ctx: &Ctx, run: &Run, gates: &Gates) -> CliResult<()> {
         )));
     }
 
-    println!("\nThe filter stage left items for you to review:\n");
-    println!("{}", show::read_review(run).unwrap_or_default());
+    say!("\nThe filter stage left items for you to review:\n");
+    say!("{}", show::read_review(run).unwrap_or_default());
 
     let name = ui::ask("Type your name to approve this review", false)?;
 
@@ -501,7 +499,7 @@ fn print_usage(run: &Run, usage: &UsageLog) {
     let total = usage.total();
 
     if total != can_opener_core::model::Usage::default() {
-        println!(
+        say!(
             "Model use, all stages: {}",
             ui::describe_usage(&run.state.options.model.model, &total)
         );
@@ -512,20 +510,20 @@ pub fn print_summary(run: &Run) {
     let build = run.root.join("build");
     let state = &run.state;
 
-    println!("\nDone.");
-    println!("  Rebuild:  {}", build.display());
-    println!("  Report:   {}", build.join("PROVENANCE.md").display());
+    say!("\nDone.");
+    say!("  Rebuild:  {}", build.display());
+    say!("  Report:   {}", build.join("PROVENANCE.md").display());
 
     if let Some(parity) = show::read_parity(run) {
-        println!("  Parity:   {}", parity.headline.text);
+        say!("  Parity:   {}", parity.headline.text);
     }
 
-    println!("  License:  {}", state.options.license);
+    say!("  License:  {}", state.options.license);
 
     if let Some(sign_off) = &state.sign_off {
-        println!("  Signed:   {}", sign_off.name);
+        say!("  Signed:   {}", sign_off.name);
     }
 
-    println!("\nAI-assisted independent reimplementation; review it before you publish.");
-    println!("{REPORT_DISCLAIMER}");
+    say!("\nAI-assisted independent reimplementation; review it before you publish.");
+    say!("{REPORT_DISCLAIMER}");
 }

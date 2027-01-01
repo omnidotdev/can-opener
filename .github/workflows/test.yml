@@ -22,3 +22,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --workspace
+
+  linux-binary:
+    name: Linux binary (${{ matrix.target }}) 🐧
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: scripts/build-linux.sh ${{ matrix.target }}
+      - name: Run on an older distribution
+        if: startsWith(matrix.target, 'x86_64')
+        run: docker run --rm -v "$PWD/target/${{ matrix.target }}/release/can:/can:ro" debian:10-slim /can --version

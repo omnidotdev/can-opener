@@ -19,16 +19,16 @@ pub fn run(ctx: &Ctx, args: &ReviewArgs) -> CliResult<()> {
     }
 
     if !filter::needs_review(&run)? {
-        println!("Nothing to review for run {id}.");
+        say!("Nothing to review for run {id}.");
         return Ok(());
     }
 
     if build::is_review_approved(&run)? {
-        println!("The review for run {id} is already approved.");
+        say!("The review for run {id} is already approved.");
         return Ok(());
     }
 
-    println!("{}", show::read_review(&run).unwrap_or_default());
+    say!("{}", show::read_review(&run).unwrap_or_default());
 
     let name = match (&args.name, ctx.interactive) {
         (Some(name), _) => name.clone(),
@@ -41,7 +41,7 @@ pub fn run(ctx: &Ctx, args: &ReviewArgs) -> CliResult<()> {
     };
 
     build::approve_review(&run, &name)?;
-    println!(
+    say!(
         "Review approved by {}. Continue with `can resume {id}`.",
         name.trim()
     );

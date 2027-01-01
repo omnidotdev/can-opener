@@ -31,37 +31,40 @@ pub fn read_audit(run: &Run) -> Option<Report> {
 /// What Scout found, in a few lines
 pub fn print_scout(report: &ScoutReport) {
     match (&report.license.id, report.is_open_source) {
-        (Some(id), true) => println!("License: {id} (already open source)"),
-        (Some(id), false) => println!("License: {id}"),
-        (None, _) => println!("License: not detected"),
+        (Some(id), true) => say!("License: {id} (already open source)"),
+        (Some(id), false) => say!("License: {id}"),
+        (None, _) => say!("License: not detected"),
     }
 
     if !report.alternatives.is_empty() {
-        println!("Existing open alternatives:");
+        say!("Existing open alternatives:");
 
         for alternative in &report.alternatives {
             let licenses = alternative.licenses.join(", ");
 
-            println!(
+            say!(
                 "  {} ({licenses}) {}",
-                alternative.name, alternative.source_code_url
+                alternative.name,
+                alternative.source_code_url
             );
         }
     }
 
     if !report.forks.is_empty() {
-        println!("Popular forks:");
+        say!("Popular forks:");
 
         for fork in &report.forks {
-            println!(
+            say!(
                 "  {} ({} stars) {}",
-                fork.full_name, fork.stars, fork.html_url
+                fork.full_name,
+                fork.stars,
+                fork.html_url
             );
         }
     }
 
     for warning in &report.warnings {
-        println!("Note: {warning}");
+        say!("Note: {warning}");
     }
 }
 
