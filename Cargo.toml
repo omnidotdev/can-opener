@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/can-opener-core", "crates/can-opener"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Omni <team@omni.dev>"]
@@ -12,7 +12,7 @@ repository = "https://github.com/omnidotdev/can-opener"
 homepage = "https://canopener.omni.dev"
 
 [workspace.dependencies]
-can-opener-core = { path = "crates/can-opener-core", version = "0.1.0" }
+can-opener-core = { path = "crates/can-opener-core", version = "0.2.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
