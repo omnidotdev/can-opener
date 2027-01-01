@@ -2,7 +2,7 @@
   "name": "@omnidotdev/can-opener",
   "version": "0.2.0",
   "private": true,
-  "description": "Turn closed source into open source",
+  "description": "Open source anything",
   "type": "module",
   "packageManager": "bun@1.4.4",
   "repository": {

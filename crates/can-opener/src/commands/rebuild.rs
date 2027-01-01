@@ -60,7 +60,7 @@ pub async fn resume(ctx: &Ctx, args: ResumeArgs) -> CliResult<()> {
         false,
     );
 
-    println!("Resuming run {}.", run.state.id);
+    say!("Resuming run {}.", run.state.id);
     pipeline::drive(ctx, &mut run, &gates).await
 }
 
@@ -116,7 +116,7 @@ fn create_run(ctx: &Ctx, setup: &SetupArgs, yes: bool) -> CliResult<Run> {
         RunState::new(target, options, Vec::new(), &acceptance),
     )?;
 
-    println!("Run {} in {}", run.state.id, run.root.display());
+    say!("Run {} in {}", run.state.id, run.root.display());
 
     Ok(run)
 }

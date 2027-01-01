@@ -1,6 +1,6 @@
 [package]
 name = "can-opener"
-description = "Turn closed source into open source"
+description = "Open source anything"
 keywords = ["cli", "open-source", "foss", "licensing", "compliance"]
 categories = ["command-line-utilities", "development-tools"]
 readme = "../../README.md"

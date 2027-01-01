@@ -189,6 +189,24 @@ fn terms_accept_shows_the_text_and_records_it() {
 }
 
 #[test]
+fn a_closed_stdout_does_not_stop_a_command() {
+    let env = Env::new();
+    let (reader, writer) = std::io::pipe().unwrap();
+
+    drop(reader);
+
+    let status = Process::new(assert_cmd::cargo::cargo_bin("can"))
+        .env("CAN_OPENER_CONFIG_DIR", &env.config)
+        .args(["terms", "--accept"])
+        .stdout(writer)
+        .status()
+        .unwrap();
+
+    assert!(status.success());
+    assert!(env.config.join("acceptance.json").is_file());
+}
+
+#[test]
 fn commands_refuse_without_accepted_terms() {
     let env = Env::new();
 

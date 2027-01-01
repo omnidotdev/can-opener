@@ -2,7 +2,7 @@
 pkgname=omnidotdev-can-opener-bin
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Turn closed source into open source (pre-built)"
+pkgdesc="Open source anything (pre-built)"
 arch=('x86_64')
 url="https://canopener.omni.dev"
 license=('Apache-2.0')

@@ -1,5 +1,15 @@
 //! Can Opener command line
 
+/// Print a line to stdout, ignoring write errors. `println!` panics when the
+/// reader goes away (`can terms | head`), which would also cut a run short
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 mod cli;
 mod commands;
 mod error;
