@@ -287,6 +287,31 @@ fn web_target(run: &Run) -> Result<(url::Url, web_tools::NavGuard)> {
     Ok((start, guard))
 }
 
+/// Whether robots.txt closes `url` to automated tools, or cannot be read
+///
+/// Costs no model request. A host the navigation rules refuse is not contacted and answers
+/// `false`, so Study reports the real reason
+///
+/// # Errors
+///
+/// Returns [`Error::Http`] when the HTTP client cannot be built
+pub async fn closed_to_robots(url: &str) -> Result<bool> {
+    let Ok(start) = url::Url::parse(url) else {
+        return Ok(false);
+    };
+    let Some(guard) = web_tools::NavGuard::new(&start) else {
+        return Ok(false);
+    };
+
+    if guard.check_host(&start).await.is_err() {
+        return Ok(false);
+    }
+
+    let robots = web_robots::RobotsCache::new(web_robots::http_client(&guard)?);
+
+    Ok(!robots.allows(&start).await)
+}
+
 /// Refuse a site whose robots.txt closes the start page, before any model request is paid for
 async fn require_open_to_robots(robots: &web_robots::RobotsCache, start: &url::Url) -> Result<()> {
     if robots.allows(start).await {

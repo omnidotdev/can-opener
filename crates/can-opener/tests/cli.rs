@@ -693,3 +693,94 @@ fn usage_errors_keep_exit_code_two() {
 
     env.cmd().arg("--no-such-flag").assert().code(2);
 }
+
+/// A local site that closes itself to automated tools; the thread ends with the test process
+fn closed_site() -> String {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let body = "User-agent: *\nDisallow: /\n";
+            let _ = stream.read(&mut [0; 2048]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    address
+}
+
+#[test]
+fn a_closed_site_is_rebuilt_from_a_material_folder() {
+    let env = Env::new();
+
+    env.accept();
+
+    let site = closed_site();
+    let open = |name: &str| {
+        let mut cmd = env.cmd();
+
+        cmd.args([
+            "open",
+            &site,
+            "--original-name",
+            "Acme Draw",
+            "--name",
+            name,
+        ]);
+        cmd
+    };
+    let folder = env.out.join("127.0.0.1-material");
+
+    // A name carrying the original's is refused before the user collects anything
+    open("acme-draw-clone")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("too close"));
+    assert!(!folder.exists());
+
+    open("gizmo")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("127.0.0.1-material"));
+    assert!(folder.is_dir());
+    assert!(!env.out.join(".can-opener").exists());
+
+    // Hidden files the system adds are not material
+    std::fs::write(folder.join(".DS_Store"), "x").unwrap();
+    open("gizmo")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Run the same command again"));
+
+    // With material the same command starts a run and stops only at the attestation
+    std::fs::write(folder.join("notes.md"), "The pen tool draws a line.").unwrap();
+    open("gizmo")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Run "))
+        .stderr(predicate::str::contains("--attest"));
+
+    let id = std::fs::read_dir(env.out.join(".can-opener/runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let run = Run::open(&env.out, id.to_str().unwrap()).unwrap();
+
+    assert!(
+        matches!(run.state.target, Target::Folder { ref name, .. } if name == "Acme Draw"),
+        "{:?}",
+        run.state.target
+    );
+    // A local address is no brand, and rebuilds mention it all the time
+    assert_eq!(run.state.options.extra_forbidden_names.len(), 0);
+}

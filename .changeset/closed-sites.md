@@ -1,5 +1,5 @@
 ---
-"@omnidotdev/can-opener": patch
+"@omnidotdev/can-opener": minor
 ---
 
-A site whose robots.txt closes it to automated tools now stops the run right away, before any model request is paid for, and the message explains how to use a folder of material instead.
+Sites that block automated tools can now be rebuilt too: `can open` makes a folder for your own screenshots and notes, and running the same command again rebuilds from them. No model request is made until the folder has something in it.
