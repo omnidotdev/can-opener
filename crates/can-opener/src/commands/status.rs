@@ -13,8 +13,8 @@ pub fn run(ctx: &Ctx, run_id: Option<&str>) -> CliResult<()> {
     let run = open_run(&ctx.out, run_id)?;
     let state = &run.state;
     let target = match &state.target {
-        Target::Repo { location } => location.as_str(),
         Target::Web { url } => url.as_str(),
+        Target::Repo { location } | Target::Folder { location, .. } => location.as_str(),
     };
 
     println!("Run:     {}", state.id);

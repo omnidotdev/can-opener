@@ -169,7 +169,7 @@ fn run_checks(
     canaries: &[String],
 ) -> Result<(Checks, Coverage)> {
     let study = run.dir(Stage::Study)?;
-    let repo = matches!(run.state.target, Target::Repo { .. });
+    let repo = run.state.target.has_source_tree();
     let source = study.join("source");
     let pages = study.join("pages");
     let rebuild = read_tree(build, Side::Rebuild)?;
@@ -410,7 +410,7 @@ fn identical_check(
     expected: Option<&post::Expected>,
 ) -> Result<IdenticalReport> {
     let study = run.dir(Stage::Study)?;
-    let mut original = if matches!(run.state.target, Target::Repo { .. }) {
+    let mut original = if run.state.target.has_source_tree() {
         files::walk(&study.join("source"), Side::Rebuild)?.files
     } else {
         let mut all = files::walk(&study.join("pages"), Side::Rebuild)?.files;
@@ -518,6 +518,7 @@ fn gather(run: &Run, build: &Path, checks: Checks, coverage: Coverage) -> Result
     let (kind, location) = match &state.target {
         Target::Repo { location } => ("repository", location.clone()),
         Target::Web { url } => ("web app", url.clone()),
+        Target::Folder { location, name } => ("folder of material", format!("{name} ({location})")),
     };
 
     Ok(Report {

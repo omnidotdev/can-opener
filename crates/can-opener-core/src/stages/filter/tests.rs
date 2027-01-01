@@ -571,6 +571,79 @@ fn skipping_review_fails_closed() {
     assert!(!can_skip_review(&web));
 }
 
+fn folder(root: &Path) -> Target {
+    Target::Folder {
+        location: root.display().to_string(),
+        name: "Acme Draw".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_folder_with_screenshots_always_needs_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run_ = make_run(dir.path());
+
+    with_study(dir.path());
+    std::fs::write(
+        dir.path().join("study/source/main.png"),
+        b"\x89PNG\r\n\x1a\n\0\0",
+    )
+    .unwrap();
+    run_.state.target = folder(dir.path());
+
+    let outcome = run(&mut run_, &ScriptedProvider::new(clean_script()))
+        .await
+        .unwrap();
+
+    assert!(outcome.needs_review);
+    assert!(needs_review(&run_).unwrap());
+
+    let notes = std::fs::read_to_string(dir.path().join("filter/REVIEW.md")).unwrap();
+
+    assert!(notes.contains("1 of the files you supplied"), "{notes}");
+
+    // A detected closed license does not let a folder target skip the review
+    scout_report(
+        dir.path(),
+        false,
+        "source_available",
+        Some("BUSL-1.1"),
+        None,
+    );
+    assert!(!can_skip_review(&run_));
+}
+
+#[tokio::test]
+async fn a_folder_of_text_is_compared_and_its_name_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run_ = make_run(dir.path());
+
+    with_study(dir.path());
+    run_.state.target = folder(dir.path());
+
+    let outcome = run(&mut run_, &ScriptedProvider::new(clean_script()))
+        .await
+        .unwrap();
+
+    assert!(!outcome.needs_review);
+
+    let mut script = vec![
+        read_all(),
+        write_all("A tool like acme-draw.\n", CLEAN_FEATURES),
+        Reply::text("Done."),
+    ];
+
+    for _ in 0..3 {
+        script.extend(fix("00-overview.md", "Still AcmeDraw.\n"));
+    }
+
+    let error = run(&mut run_, &ScriptedProvider::new(script))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::Leak { .. }), "{error:?}");
+}
+
 #[test]
 fn scout_report_fixture_matches_the_real_type() {
     let dir = tempfile::tempdir().unwrap();

@@ -1430,6 +1430,8 @@ pub fn forbidden_names(run: &Run) -> Result<ForbiddenNames> {
                 add(&host, 4);
             }
         }
+        // The user typed this name, so even a short one counts
+        Target::Folder { name, .. } => add(name, 1),
     }
 
     for name in &run.state.options.extra_forbidden_names {
@@ -1618,7 +1620,7 @@ pub fn collect_source_texts(run: &Run) -> Result<Corpus> {
 pub fn collect_source_texts_capped(run: &Run, max_bytes: usize) -> Result<Corpus> {
     let study = run.dir(Stage::Study)?;
     let (root, visible_text_only) = match run.state.target {
-        Target::Repo { .. } => (study.join("source"), false),
+        Target::Repo { .. } | Target::Folder { .. } => (study.join("source"), false),
         Target::Web { .. } => (study.join("pages"), true),
     };
     let excluded_dirs = Arc::new(AtomicUsize::new(0));

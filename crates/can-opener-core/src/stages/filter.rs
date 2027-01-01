@@ -321,7 +321,11 @@ async fn run_inner(
         if findings.is_empty() {
             append_flags(&gate.review_path, &flags)?;
 
-            let needs_review = notes_pending || !flags.is_empty();
+            let uncompared = uncompared_material(&run.state.target, &gate.corpus.coverage);
+
+            append_uncompared(&gate.review_path, uncompared)?;
+
+            let needs_review = notes_pending || !flags.is_empty() || uncompared > 0;
 
             write_json_atomic(
                 &gate.report_path,
@@ -373,8 +377,8 @@ async fn run_inner(
 /// source. That means the license was detected and classified source-available or proprietary
 /// (an absent or unrecognized license proves nothing), the report does not call the target
 /// open source, and no open alternative matches the target's name as the same project. A missing
-/// or unparsable report, and every web target (Scout detects no license for a web app), may
-/// not skip
+/// or unparsable report, every web target (Scout detects no license for a web app), and every
+/// folder target may not skip
 #[must_use]
 pub fn can_skip_review(run: &Run) -> bool {
     let report = run
@@ -387,7 +391,7 @@ pub fn can_skip_review(run: &Run) -> bool {
         return false;
     };
 
-    if matches!(run.state.target, Target::Web { .. }) || report.is_open_source {
+    if !matches!(run.state.target, Target::Repo { .. }) || report.is_open_source {
         return false;
     }
 
@@ -510,6 +514,42 @@ fn structure_problems(raw: &Spec, clean: &Spec) -> Vec<LeakFinding> {
     }
 
     problems
+}
+
+/// Files of a folder target whose text the leak check cannot read, such as screenshots
+///
+/// The Study agent reads the words in a screenshot, but the check compares text files only, so a
+/// person has to look for copied wording from these. A repository's own images are not study
+/// material in that sense: its agent never sees them
+const fn uncompared_material(target: &Target, coverage: &leak::Coverage) -> usize {
+    match target {
+        Target::Folder { .. } => {
+            coverage.skipped_binary + coverage.skipped_unreadable + coverage.skipped_too_large
+        }
+        Target::Repo { .. } | Target::Web { .. } => 0,
+    }
+}
+
+/// Ask for a human read of the spec when some material could not be compared
+fn append_uncompared(review_path: &Path, files: usize) -> Result<()> {
+    if files == 0 {
+        return Ok(());
+    }
+
+    let mut text = std::fs::read_to_string(review_path).unwrap_or_default();
+
+    if text.trim().is_empty() {
+        "# Items to review\n".clone_into(&mut text);
+    }
+
+    let _ = write!(
+        text,
+        "\n## Material the checks cannot read\n\nThe automatic copy check reads text files only, \
+         and {files} of the files you supplied (such as screenshots) are not text. Read the \
+         spec and check that no wording, names, or labels from them were copied.\n"
+    );
+
+    crate::util::write_bytes_atomic(review_path, text.as_bytes())
 }
 
 /// Add the automated flags to the notes, for the person who reviews them

@@ -110,7 +110,9 @@ pub async fn drive(ctx: &Ctx, run: &mut Run, gates: &Gates) -> CliResult<()> {
     if !run.state.completed.contains(&Stage::Study) {
         let before = meter();
         let result = match &run.state.target {
-            Target::Repo { .. } => timed("study", study::run_repo(run, need(provider)?)).await,
+            Target::Repo { .. } | Target::Folder { .. } => {
+                timed("study", study::run_repo(run, need(provider)?)).await
+            }
             Target::Web { .. } => timed("study", study::run_web(run, need(provider)?)).await,
         };
         let outcome = settle(
@@ -303,7 +305,7 @@ async fn timed<T>(label: &str, work: impl Future<Output = Result<T, CoreError>>)
 fn check_yes_review(run: &Run, gates: &Gates) -> CliResult<()> {
     if gates.yes_review && !filter::can_skip_review(run) {
         return Err(CliError::failed(
-            "--yes-review is not allowed here. It needs a target whose license was detected as closed, with no open project of the same name, and this one is open source, has no detected license, or is a web app. Review the spec yourself with `can review`.",
+            "--yes-review is not allowed here. It needs a target whose license was detected as closed, with no open project of the same name, and this one is open source, has no detected license, or is a web app or a folder of material. Review the spec yourself with `can review`.",
         ));
     }
 

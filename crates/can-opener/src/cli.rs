@@ -21,7 +21,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Rebuild a tool (a source repo or a web app) as your own independent open source version
+    /// Rebuild a tool (a source repo, a web app, or a folder of material about any software) as your own independent open source version
     Open(RebuildArgs),
     /// Continue the latest (or a given) run from its next stage
     Resume(ResumeArgs),
@@ -56,8 +56,13 @@ pub struct RunRef {
 
 #[derive(Args)]
 pub struct ScoutArgs {
-    /// Repository (URL or local path) or web app URL
+    /// Repository (URL or local path), web app URL, or a folder of material (screenshots, help
+    /// pages, notes) about any software
     pub target: String,
+    /// Name of the original software (required for a folder of material); it is kept out of the
+    /// rebuild
+    #[arg(long)]
+    pub original_name: Option<String>,
 }
 
 #[derive(Args)]
@@ -98,8 +103,13 @@ pub struct ModelArgs {
 
 #[derive(Args)]
 pub struct SetupArgs {
-    /// Repository (URL or local path) or web app URL
+    /// Repository (URL or local path), web app URL, or a folder of material (screenshots, help
+    /// pages, notes) about any software
     pub target: String,
+    /// Name of the original software (required for a folder of material); it is kept out of the
+    /// rebuild
+    #[arg(long)]
+    pub original_name: Option<String>,
     /// Name of the rebuild (required; it must differ from the original's names)
     #[arg(long)]
     pub name: String,
@@ -125,7 +135,7 @@ pub struct GateArgs {
     /// Accept the defaults instead of asking pickers; never skips terms, attestations, review, or sign-off
     #[arg(long)]
     pub yes: bool,
-    /// Skip the human review of the clean spec (refused for open source, unknown-license, and web targets)
+    /// Skip the human review of the clean spec (refused for open source, unknown-license, web, and folder targets)
     #[arg(long)]
     pub yes_review: bool,
     /// Confirm the standard attestation (the text is printed) without a prompt

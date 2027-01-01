@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
+use base64::Engine as _;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 
@@ -45,6 +46,9 @@ const MAX_GREP_FILES: usize = 20_000;
 /// Most bytes `grep` reads in one call
 const MAX_GREP_TOTAL: u64 = 64 * 1024 * 1024;
 
+/// Largest image `view_image` sends (base64 grows it by a third, and providers cap it at 5 MB)
+const MAX_IMAGE_BYTES: u64 = 3 * 1024 * 1024;
+
 /// Compiled regex size limit
 const REGEX_LIMIT: usize = 1024 * 1024;
 
@@ -65,6 +69,15 @@ pub fn repo_tools(source: PathBuf, raw_spec: PathBuf) -> Vec<Box<dyn Tool>> {
         }),
         Box::new(WriteSpecSection::new(raw_spec, "the raw spec")),
     ]
+}
+
+/// The study tools for a folder of collected material: [`repo_tools`] plus image viewing
+#[must_use]
+pub fn folder_tools(source: PathBuf, raw_spec: PathBuf) -> Vec<Box<dyn Tool>> {
+    let mut tools = repo_tools(source.clone(), raw_spec);
+
+    tools.push(Box::new(ViewImage { root: source }));
+    tools
 }
 
 /// The tool that writes raw spec sections into `raw_spec`
@@ -377,6 +390,78 @@ impl Tool for ReadFile {
     }
 }
 
+struct ViewImage {
+    root: PathBuf,
+}
+
+impl ViewImage {
+    /// Media type and bytes of an image, with the type taken from the content, not the name
+    fn read(&self, relative: &str) -> Result<(&'static str, Vec<u8>), String> {
+        let path = resolve(&self.root, relative)?;
+        let meta = std::fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+
+        if !meta.is_file() {
+            return Err(format!("`{relative}` is not a regular file"));
+        }
+
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "`{relative}` is larger than the {} MB image limit; skip it",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let bytes = std::fs::read(&path).map_err(|err| format!("cannot open: {err}"))?;
+        let media_type = match image::guess_format(&bytes) {
+            Ok(image::ImageFormat::Png) => "image/png",
+            Ok(image::ImageFormat::Jpeg) => "image/jpeg",
+            Ok(image::ImageFormat::Gif) => "image/gif",
+            Ok(image::ImageFormat::WebP) => "image/webp",
+            _ => {
+                return Err(format!(
+                    "`{relative}` is not a PNG, JPEG, GIF, or WebP image"
+                ));
+            }
+        };
+
+        Ok((media_type, bytes))
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for ViewImage {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "view_image".to_owned(),
+            description: "Look at a PNG, JPEG, GIF, or WebP image from the source tree, such as a \
+                          screenshot"
+                .to_owned(),
+            schema: schema(
+                &json!({ "path": { "type": "string", "description": "Image relative to the source root" } }),
+                &["path"],
+            ),
+        }
+    }
+
+    async fn call(&self, input: Value) -> ToolOutput {
+        let Some(relative) = input["path"].as_str() else {
+            return ToolOutput::Error("path is required".to_owned());
+        };
+
+        match self.read(relative) {
+            Ok((media_type, bytes)) => ToolOutput::Blocks(vec![json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                },
+            })]),
+            Err(message) => ToolOutput::Error(message),
+        }
+    }
+}
+
 struct Grep {
     root: PathBuf,
     max_files: usize,
@@ -665,6 +750,48 @@ mod tests {
         source: std::path::PathBuf,
         raw: std::path::PathBuf,
         tools: Vec<Box<dyn Tool>>,
+    }
+
+    #[tokio::test]
+    async fn view_image_sends_images_by_content_and_stays_in_the_root() {
+        let fx = fixture();
+        let tools = super::folder_tools(fx.source.clone(), fx.raw.clone());
+        let view = tools
+            .iter()
+            .find(|tool| tool.spec().name == "view_image")
+            .unwrap();
+
+        // The type comes from the content, whatever the name says
+        std::fs::write(fx.source.join("shot.jpg"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(fx.source.join("fake.png"), "not an image").unwrap();
+        std::fs::write(
+            fx.source.join("huge.png"),
+            vec![0_u8; usize::try_from(super::MAX_IMAGE_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+
+        let ToolOutput::Blocks(blocks) = view.call(json!({ "path": "shot.jpg" })).await else {
+            panic!("expected an image");
+        };
+
+        assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+
+        for path in [
+            "fake.png",
+            "huge.png",
+            "../raw-spec",
+            "/etc/passwd",
+            "src",
+            "gone.png",
+        ] {
+            assert!(
+                matches!(
+                    view.call(json!({ "path": path })).await,
+                    ToolOutput::Error(_)
+                ),
+                "{path}"
+            );
+        }
     }
 
     fn fixture() -> Fixture {

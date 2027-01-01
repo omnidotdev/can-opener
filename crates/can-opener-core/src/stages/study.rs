@@ -37,6 +37,8 @@ pub const STUDY_TOKEN_BUDGET: u64 = 8_000_000;
 
 const SYSTEM_PROMPT: &str = include_str!("prompts/study_repo.md");
 
+const FOLDER_SYSTEM_PROMPT: &str = include_str!("prompts/study_folder.md");
+
 const WEB_SYSTEM_PROMPT: &str = include_str!("prompts/study_web.md");
 
 /// Where saved images go, relative to the study folder
@@ -60,7 +62,7 @@ pub struct StudyOutcome {
     pub usage: Usage,
 }
 
-/// Study a repository target
+/// Study a repository or folder target
 ///
 /// Needs `<run>/study/source` from Scout. Detects the stack, writes `study/stack.json`, seeds
 /// `study/raw-spec/05-stack.md` with the detected table (the agent's notes for that section are
@@ -88,11 +90,22 @@ pub async fn run_repo(run: &mut Run, provider: &dyn Provider) -> Result<StudyOut
     let table = stack_detect::render_markdown(&facts);
     let raw_spec = seed_raw_spec(&study, &facts, &table)?;
 
+    let (prompt, tools) = if matches!(run.state.target, Target::Folder { .. }) {
+        (
+            FOLDER_SYSTEM_PROMPT,
+            repo_tools::folder_tools(source, raw_spec.clone()),
+        )
+    } else {
+        (
+            SYSTEM_PROMPT,
+            repo_tools::repo_tools(source, raw_spec.clone()),
+        )
+    };
     let agent = crate::agent::Agent::new(
         Stage::Study,
         provider,
-        SYSTEM_PROMPT.to_owned(),
-        repo_tools::repo_tools(source, raw_spec.clone()),
+        prompt.to_owned(),
+        tools,
         Effort::High,
         run.transcripts_dir()?,
     )?
@@ -494,6 +507,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["grep", "list_dir", "read_file", "write_spec_section"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_folder_target_gets_its_own_prompt_and_can_view_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = make_run(dir.path());
+
+        with_source(dir.path());
+        run.state.target = Target::Folder {
+            location: dir.path().display().to_string(),
+            name: "Acme Draw".to_owned(),
+        };
+
+        let provider =
+            ScriptedProvider::new(full_script("## F1: Draw\nBehavior.\nAcceptance: drawn\n"));
+
+        run_repo(&mut run, &provider).await.unwrap();
+
+        let turn = &provider.turns()[0];
+
+        assert!(turn.system.contains("You do not have the original itself"));
+        assert!(turn.system.contains("never see"));
+        assert!(turn.tools.iter().any(|tool| tool.name == "view_image"));
     }
 
     #[tokio::test]

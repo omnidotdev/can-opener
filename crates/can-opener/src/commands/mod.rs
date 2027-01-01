@@ -48,7 +48,7 @@ pub async fn dispatch(cli: Cli) -> CliResult<()> {
         Command::Spec(args) => rebuild::spec(&ctx, args).await,
         Command::Resume(args) => rebuild::resume(&ctx, args).await,
         Command::Status(args) => status::run(&ctx, args.run_id.as_deref()),
-        Command::Scout(args) => scout::run(&args.target).await,
+        Command::Scout(args) => scout::run(&args.target, args.original_name.as_deref()).await,
         Command::Audit(args) => audit::run(&ctx, args.run_id.as_deref()).await,
         Command::SignOff(args) => signoff::run(&ctx, &args),
         Command::Review(args) => review::run(&ctx, &args),
