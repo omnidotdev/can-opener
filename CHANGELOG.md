@@ -1,0 +1,17 @@
+# @omnidotdev/can-opener
+
+## 0.2.0
+
+### Minor Changes
+
+- [#29](https://github.com/omnidotdev/can-opener/pull/29) [`307dfd7`](https://github.com/omnidotdev/can-opener/commit/307dfd77a166fd8575bf2b09f6f53c073a3e67e6) Thanks [@coopbri](https://github.com/coopbri)! - `can open` now accepts a folder of material (screenshots, help pages, notes, exports) as the target, with `--original-name`, so you can rebuild desktop, mobile and other software that has no public source or web version.
+
+- [#23](https://github.com/omnidotdev/can-opener/pull/23) [`6eaad7c`](https://github.com/omnidotdev/can-opener/commit/6eaad7ce7de3514a30494c05b59172e27902ac29) Thanks [@coopbri](https://github.com/coopbri)! - Rebuild a source repo or a logged-out web app as an independent open source reimplementation, with a spec, parity tests, a data importer, and a provenance report you sign.
+
+### Patch Changes
+
+- [#27](https://github.com/omnidotdev/can-opener/pull/27) [`0c9fea3`](https://github.com/omnidotdev/can-opener/commit/0c9fea3b636b8cac42e71951e67f763d21f71ba9) Thanks [@coopbri](https://github.com/coopbri)! - The final Can Opener Terms of Use are shown on first run, with the full text at https://omni.dev/legal/can-opener.
+
+- [#26](https://github.com/omnidotdev/can-opener/pull/26) [`6423f99`](https://github.com/omnidotdev/can-opener/commit/6423f9902b899d64d4e90c6a3a3f190f73c6ab04) Thanks [@coopbri](https://github.com/coopbri)! - Running `can` alone now shows the help, a missing Synapse key is reported before a run starts with a link to create one, and cost estimates use current model prices.
+
+- [#28](https://github.com/omnidotdev/can-opener/pull/28) [`cef80f8`](https://github.com/omnidotdev/can-opener/commit/cef80f8d763a63d0a414a450bacdf2a4c2700bd8) Thanks [@coopbri](https://github.com/coopbri)! - When Synapse refuses a request because the workspace is out of credits or the key is not recognized, the error now says where to add credits or create a key.
