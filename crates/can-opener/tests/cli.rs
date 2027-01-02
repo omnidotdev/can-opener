@@ -746,9 +746,10 @@ fn a_closed_site_is_rebuilt_from_a_material_folder() {
         .stderr(predicate::str::contains("too close"));
     assert!(!folder.exists());
 
+    // Exit 4: a person has to collect the material
     open("gizmo")
         .assert()
-        .failure()
+        .code(4)
         .stderr(predicate::str::contains("127.0.0.1-material"));
     assert!(folder.is_dir());
     assert!(!env.out.join(".can-opener").exists());
@@ -783,4 +784,96 @@ fn a_closed_site_is_rebuilt_from_a_material_folder() {
     );
     // A local address is no brand, and rebuilds mention it all the time
     assert_eq!(run.state.options.extra_forbidden_names.len(), 0);
+}
+
+#[test]
+fn the_agent_guide_names_only_real_commands_and_needs_no_terms() {
+    let env = Env::new();
+    let output = env
+        .cmd()
+        .arg("guide")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let guide = String::from_utf8(output).unwrap();
+
+    assert!(guide.starts_with("---\nname: can-opener\n"), "{guide}");
+
+    for command in [
+        "open", "spec", "resume", "doctor", "scout", "status", "guide", "terms", "review",
+        "sign-off",
+    ] {
+        assert!(guide.contains(&format!("can {command}")), "{command}");
+        env.cmd().args([command, "--help"]).assert().success();
+    }
+
+    for flag in [
+        "--yes",
+        "--attest",
+        "--attest-open-source",
+        "--license",
+        "--stack",
+        "--stop-after",
+        "--sign-off",
+        "--original-name",
+        "--name",
+    ] {
+        assert!(guide.contains(flag), "{flag}");
+        env.cmd()
+            .args(["open", "--help"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(flag));
+    }
+}
+
+#[test]
+fn status_json_reports_the_next_step() {
+    let env = Env::new();
+
+    env.accept();
+
+    let run = fixture_run(&env.out);
+    let output = env
+        .cmd()
+        .args(["status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let status: serde_json::Value = serde_json::from_slice(&output).unwrap();
+
+    assert_eq!(status["run"], run.state.id.as_str());
+    assert_eq!(status["next_stage"], "scout");
+    assert_eq!(
+        status["next_command"],
+        format!("can resume {}", run.state.id)
+    );
+    assert_eq!(status["completed"].as_array().unwrap().len(), 0);
+    assert!(status["audit"].is_null());
+}
+
+#[test]
+fn doctor_lists_what_is_missing_and_never_prints_a_key() {
+    let env = Env::new();
+
+    env.cmd()
+        .arg("doctor")
+        .env_remove("ANTHROPIC_API_KEY")
+        .assert()
+        .code(1)
+        .stdout(
+            predicate::str::contains("missing  Terms accepted")
+                .and(predicate::str::contains("missing  Model key")),
+        );
+
+    env.accept();
+    env.cmd().arg("doctor").assert().stdout(
+        predicate::str::contains("ok       Terms accepted")
+            .and(predicate::str::contains("ok       Model key"))
+            .and(predicate::str::contains("test-key").not()),
+    );
 }

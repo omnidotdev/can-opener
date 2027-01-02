@@ -1,6 +1,7 @@
 //! Command implementations
 
 mod audit;
+mod doctor;
 mod model;
 mod pipeline;
 mod rebuild;
@@ -36,9 +37,16 @@ pub async fn dispatch(cli: Cli) -> CliResult<()> {
         interactive: crate::ui::is_interactive(),
     };
 
-    // The terms command is the only one that works before the terms are accepted
-    if let Command::Terms { accept } = cli.command {
-        return terms::run(&ctx, accept);
+    // These run nothing on a target, so they work before the terms are accepted
+    match cli.command {
+        Command::Terms { accept } => return terms::run(&ctx, accept),
+        Command::Doctor => return doctor::run().await,
+        Command::Guide => {
+            say!("{}", include_str!("../guide.md").trim_end());
+
+            return Ok(());
+        }
+        _ => {}
     }
 
     terms::ensure_accepted(&ctx)?;
@@ -47,12 +55,12 @@ pub async fn dispatch(cli: Cli) -> CliResult<()> {
         Command::Open(args) => rebuild::rebuild(&ctx, args).await,
         Command::Spec(args) => rebuild::spec(&ctx, args).await,
         Command::Resume(args) => rebuild::resume(&ctx, args).await,
-        Command::Status(args) => status::run(&ctx, args.run_id.as_deref()),
+        Command::Status(args) => status::run(&ctx, args.run_id.as_deref(), args.json),
         Command::Scout(args) => scout::run(&args.target, args.original_name.as_deref()).await,
         Command::Audit(args) => audit::run(&ctx, args.run_id.as_deref()).await,
         Command::SignOff(args) => signoff::run(&ctx, &args),
         Command::Review(args) => review::run(&ctx, &args),
-        Command::Terms { .. } => Ok(()),
+        Command::Terms { .. } | Command::Doctor | Command::Guide => Ok(()),
     }
 }
 

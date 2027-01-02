@@ -35,7 +35,7 @@ cargo build --release
 
 Can Opener rebuilds a tool (a source repo, a logged-out web app, or a folder of material about any other software) as an independent open source reimplementation: scout, study, filter, build, verify, audit. Every stage writes to `.can-opener/runs/<run>/` and can be resumed. The installed command is `can`.
 
-Before the first run, read and accept the terms (`can terms`, then `can terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`).
+Before the first run, read and accept the terms (`can terms`, then `can terms --accept`). Builds and verification need Docker, and web targets need Chromium (or set `CHROME`). `can doctor` checks all of it and says what is missing.
 
 ```sh
 can terms --accept
@@ -48,6 +48,18 @@ can open ./acme-draw-material --original-name "Acme Draw" --name gizmo
 
 `https://` is optional for a web app. Some sites close themselves to automated tools. For those, the same command makes a `<domain>-material` folder and tells you what to put in it (your own screenshots and notes); run the command again and it rebuilds from that. For apps that are mostly behind a login, use a folder of material as below.
 
+### Use it with an agent
+
+Any coding agent that can run shell commands can drive Can Opener. Save the built-in instructions where your agent reads its skills, then ask it for a rebuild:
+
+```sh
+mkdir -p .claude/skills/can-opener && can guide > .claude/skills/can-opener/SKILL.md
+# or, for agents that read AGENTS.md
+can guide >> AGENTS.md
+```
+
+The instructions tell the agent to leave spending, the terms, attestations, the review, and the sign-off to you. `can status --json` reports progress for agents and scripts.
+
 ### Any other software
 
 For a desktop app, a mobile app, or anything else without a repo or a public web version, make a folder of what shows how it works: screenshots (PNG, JPEG, GIF or WebP, up to 3 MB each), help pages and release notes as text, your own notes on how each feature behaves, and sample exports. Pass the folder as the target with `--original-name`, which is kept out of the rebuild. The rebuild can only be as complete as the material. Text inside images cannot be checked for copying automatically, so a run with images always stops for you to review the spec. PDFs and videos are not read.
@@ -56,12 +68,14 @@ For a desktop app, a mobile app, or anything else without a repo or a public web
 | --- | --- |
 | `open <TARGET> --name <NAME>` | Run every stage. `--license` (default Apache-2.0), `--stack mirror\|typescript\|rust\|python\|go\|"<description>"`, `--toggle no-telemetry,offline,self-host,none` (default: all three; `none` turns them all off), `--sample-export <FILE>`, `--stop-after <STAGE>`, `--sign-off <NAME>` |
 | `resume [RUN_ID]` | Continue the latest (or given) run from its next stage |
-| `status [RUN_ID]` | Stages done, stack, parity, audit result, sign-off, and token use |
+| `status [RUN_ID] [--json]` | Stages done, stack, parity, audit result, sign-off, and token use |
 | `scout <TARGET>` | License and open alternatives only |
 | `spec <TARGET> --name <NAME>` | Write the clean spec only (stops after filter) |
 | `review [RUN_ID]` | Show the items Filter left for review and approve them |
 | `audit [RUN_ID]` | Re-run the audit for a run |
 | `sign-off [RUN_ID] [--name <NAME>]` | Sign the provenance report |
+| `doctor` | Check the setup (terms, model key, Docker, browser) |
+| `guide` | Print instructions for a coding agent |
 | `terms [--accept]` | Show the terms, or accept them |
 
 The name is required and must differ from the original's names. Run files go under the current directory; use `--out <DIR>` to put `.can-opener/` elsewhere.
