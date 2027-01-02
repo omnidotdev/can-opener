@@ -1,5 +1,11 @@
 # @omnidotdev/can-opener
 
+## 0.4.0
+
+### Minor Changes
+
+- [#36](https://github.com/omnidotdev/can-opener/pull/36) [`a07074f`](https://github.com/omnidotdev/can-opener/commit/a07074f6eb72e97005b921bef5104cde048e4190) Thanks [@coopbri](https://github.com/coopbri)! - Coding agents can run Can Opener for you: `can guide` prints instructions to save as an agent skill, and `can status --json` reports progress. `can doctor` checks that everything a rebuild needs is set up.
+
 ## 0.3.0
 
 ### Minor Changes
